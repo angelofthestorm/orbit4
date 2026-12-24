@@ -56,6 +56,7 @@ struct Client { service: String, done: bool, messages: VecDeque<Vec<u8>> }
 struct State { clients: BTreeMap<u32, Client>, next: u32, seen: Option<HashSet<(String, u32, u32)>> }
 static STATE: Mutex<State> = Mutex::new(State { clients: BTreeMap::new(), next: 0x10, seen: None });
 
+fn count(w: u64) -> u64 { (w as u32 as u64).min(10) }
 unsafe fn word(p: u64, i: u64) -> u64 { if mem::readable(p + i * 8, 8) { ((p + i * 8) as *const u64).read_unaligned() } else { 0 } }
 unsafe fn bytes(p: u64, n: u64) -> Option<&'static [u8]> {
     if n > 0 && n < 1 << 24 && mem::readable(p, n) { Some(std::slice::from_raw_parts(p as *const u8, n as usize)) } else { None }
@@ -316,7 +317,7 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
             if mem::readable(result, 4) { *(result as *mut u32) = 0; }
             return Ok(0);
         }
-        let (method, ins, outs) = (word(params, 0) as u32, (word(params, 0) >> 32).min(10), word(params, 1).min(10));
+        let (method, ins, outs) = (word(params, 0) as u32, (word(params, 0) >> 32).min(10), count(word(params, 1)));
         let (inl, outl, ret) = (word(params, 2), word(params, 3), word(params, 4));
         let session = LOCAL.lock().unwrap().sessions.get(&kid).map_or(0, |s| s.1);
         let mut d = vec![];
@@ -385,7 +386,7 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
         0x310 => { let st = word(params, 0); if mem::readable(st, 4) { (st as *mut u32).write_unaligned(0); } }
         _ => {
             if (op == 0x241 || op == 0x320) && service == "SceLncService" {
-                let (n, list) = if op == 0x241 { (word(params, 2), word(params, 3)) } else { (word(params, 0) >> 32, word(params, 2)) };
+                let (n, list) = if op == 0x241 { (count(word(params, 2)), word(params, 3)) } else { (word(params, 0) >> 32, word(params, 2)) };
                 let ins: Vec<String> = (0..n.min(4)).map(|i| bytes(word(list, i * 2), word(list, i * 2 + 1).min(16)).map(hex_short).unwrap_or_default()).collect();
                 crate::log!("launcher: {} {:#x} [{}]", if op == 0x241 { "async" } else { "call" }, word(params, 0) as u32, ins.join(", "));
             }
@@ -671,7 +672,7 @@ unsafe fn remote_call(op: u32, kid: u32, result: u64, params: u64, service: &str
             set(0);
         }
         0x320 => {
-            let (method, n, outs) = (word(params, 0) as u32, word(params, 0) >> 32, word(params, 1).min(10));
+            let (method, n, outs) = (word(params, 0) as u32, word(params, 0) >> 32, count(word(params, 1)));
             let (inl, outl, ret) = (word(params, 2), word(params, 3), word(params, 4));
             let rooms: Vec<String> = (0..outs).map(|i| format!("{:x}", word(outl, i * 3 + 1) as u32)).collect();
             let a = crate::shell::ask(&format!("s {kid:x} {method:x} {} {}", blobs(&ins(n, inl)), if rooms.is_empty() { "-".into() } else { rooms.join(",") }));
@@ -793,5 +794,16 @@ pub fn serve_remote(q: &str) -> String {
             }
         }
         _ => "80020003".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_ignore_the_unused_half() {
+        assert_eq!(super::count(1), 1);
+        assert_eq!(super::count(0x9029_c190_0000_0001), 1);
+        assert_eq!(super::count(0xffff_ffff_0000_0000), 0);
+        assert_eq!(super::count(11), 10);
     }
 }

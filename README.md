@@ -66,7 +66,7 @@ system_ex\app\NPXS20001\eboot.bin
 
 ### 2. Download Orbit4 and put the firmware in place
 
-Get `Orbit4-0.2.2-windows-x64.exe` from the [Releases page](https://github.com/angelofthestorm/orbit4/releases) and open it. Choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are and has buttons to open the folder or start Orbit4.
+Get `Orbit4-0.2.3-windows-x64.exe` from the [Releases page](https://github.com/angelofthestorm/orbit4/releases) and open it. Choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are and has buttons to open the folder or start Orbit4.
 
 Orbit4 is portable. Everything it uses stays in its own `Orbit4` folder, so you can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data. To update, open a newer installer and choose the same place. Your firmware, games, users and saved data are kept. The zip on the same page holds the same files, if you prefer to unpack them yourself.
 
