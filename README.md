@@ -65,12 +65,16 @@ system_ex\app\NPXS20001\eboot.bin
 
 `NPXS20001` is the home menu itself.
 
-### 2. Put the firmware in place
+### 2. Download Orbit4 and put the firmware in place
 
-Unpack the Orbit4 release into a folder you can write to, not `Program Files`. Create a folder named `firmware` beside `Orbit4.exe` and copy the three folders into it:
+Get `Orbit4-0.2.0-windows-x64.exe` from the [Releases page](https://github.com/angelofthestorm/orbit4/releases) and open it. It creates an `Orbit4` folder beside itself and starts Orbit4. Keep it somewhere you can write to, not `Program Files`. The zip on the same page holds the same files, if you prefer to unpack them yourself.
+
+Orbit4 is not code-signed, so Windows may show "Windows protected your PC". Check that the file came from the Releases page, then choose **More info > Run anyway**.
+
+Close Orbit4 and copy the three dumped folders into `firmware`:
 
 ```text
-Orbit4-0.2.0-windows-x64\
+Orbit4\
     Orbit4.exe
     bin\
     factory\
@@ -165,7 +169,7 @@ cargo test --release --bin orbit4
 powershell -ExecutionPolicy Bypass -File tools\make_release.ps1
 ```
 
-The last command creates a release zip in `release`. When running from the source folder, put `firmware` in that folder.
+The last command creates the release files in `release`. When running from the source folder, put `firmware` in that folder.
 
 ## How it works
 

@@ -22,4 +22,7 @@ Copy-Item README.md "$dest\README.md"
 Copy-Item LICENSE "$dest\LICENSE.txt"
 & "$env:SystemRoot\System32\tar.exe" -a -c -f "$dest.zip" -C (Split-Path -Parent $dest) $name
 if ($LASTEXITCODE -ne 0) { throw "the zip failed" }
+$p = Start-Process target\release\orbit4-setup.exe -ArgumentList "--pack", "`"$dest`"", "`"$dest.exe`"" -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "the single-file program failed" }
 Write-Host "$dest.zip"
+Write-Host "$dest.exe"
