@@ -26,6 +26,6 @@ fn main() {
         println!("cargo:rerun-if-changed=build.rs");
         let res = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon.res");
         std::fs::write(&res, icon(&std::fs::read("src/icon.ico").unwrap())).unwrap();
-        println!("cargo:rustc-link-arg-bin=orbit4-setup={}", res.display());
+        println!("cargo:rustc-link-arg-bins={}", res.display());
     }
 }

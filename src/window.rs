@@ -88,7 +88,7 @@ unsafe extern "system" fn handle(h: *mut c_void, m: u32, w: usize, l: isize) -> 
 unsafe fn main_loop() {
     let class = wide("Orbit4");
     let module = GetModuleHandleW(null_mut());
-    let wc = WndClassW { style: 3, proc: handle, extra: [0; 2], instance: module, icon: null_mut(), cursor: LoadCursorW(null_mut(), 32512 as _), brush: null_mut(), menu: null_mut(), name: class.as_ptr() };
+    let wc = WndClassW { style: 3, proc: handle, extra: [0; 2], instance: module, icon: LoadIconW(module, 1 as _), cursor: LoadCursorW(null_mut(), 32512 as _), brush: null_mut(), menu: null_mut(), name: class.as_ptr() };
     RegisterClassW(&wc);
     let mut r = [0i32, 0, 1280, 720];
     const OVERLAPPED: u32 = 0x00CF_0000;

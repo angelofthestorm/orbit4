@@ -58,6 +58,7 @@ extern "system" {
     pub fn TranslateMessage(m: *const c_void) -> i32;
     pub fn DispatchMessageW(m: *const c_void) -> isize;
     pub fn LoadCursorW(i: *mut c_void, n: *const u16) -> *mut c_void;
+    pub fn LoadIconW(i: *mut c_void, n: *const u16) -> *mut c_void;
     pub fn RegisterRawInputDevices(d: *const c_void, n: u32, size: u32) -> i32;
     pub fn GetRawInputData(h: *mut c_void, what: u32, data: *mut c_void, size: *mut u32, header: u32) -> u32;
     pub fn GetRawInputDeviceInfoW(h: *mut c_void, what: u32, data: *mut c_void, size: *mut u32) -> u32;

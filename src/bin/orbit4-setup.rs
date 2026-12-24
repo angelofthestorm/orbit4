@@ -10,6 +10,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"ORBIT4PK";
+#[path = "../icons.rs"]
+#[allow(dead_code)]
+mod icons;
+
 type H = *mut c_void;
 type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
 type List = Vec<(String, &'static [u8])>;
@@ -245,11 +249,11 @@ enum Act { None, Pick(usize), Install, Close, Start, Folder }
 
 struct App {
     hwnd: H, s: f32, list: &'static List, places: Vec<Place>, sel: usize, page: Page, since: Instant, born: Instant, hot: Act, hits: Vec<(Rect, Act)>,
-    error: Option<String>, dir: PathBuf, update: bool, room: Option<u64>, shown: f32, dc: H, bmp: H, bits: *mut u32, back: Vec<u32>, size: (i32, i32), fonts: [H; 8],
+    error: Option<String>, dir: PathBuf, update: bool, room: Option<u64>, shown: f32, dc: H, bmp: H, bits: *mut u32, back: Vec<u32>, size: (i32, i32), fonts: [H; 7],
 }
 static mut APP: *mut App = null_mut();
 
-const F_BODY: usize = 0; const F_BOLD: usize = 1; const F_SMALL: usize = 2; const F_HEAD: usize = 3; const F_LOGO: usize = 4; const F_ICON: usize = 5; const F_TINY: usize = 6; const F_BIG: usize = 7;
+const F_BODY: usize = 0; const F_BOLD: usize = 1; const F_SMALL: usize = 2; const F_HEAD: usize = 3; const F_LOGO: usize = 4; const F_TINY: usize = 5; const F_BIG: usize = 6;
 
 impl App {
     fn px(&self, v: f32) -> f32 { v * self.s }
@@ -259,7 +263,7 @@ impl App {
         for f in self.fonts { DeleteObject(f); }
         let make = |pt: f32, weight: i32, face: &str| CreateFontW(-(pt * self.s).round() as i32, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr());
         self.fonts = [make(15.0, 400, "Segoe UI"), make(16.0, 600, "Segoe UI"), make(13.0, 400, "Segoe UI"), make(27.0, 600, "Segoe UI"), make(50.0, 300, "Segoe UI Light"),
-                      make(22.0, 400, "Segoe MDL2 Assets"), make(12.0, 600, "Segoe UI"), make(44.0, 300, "Segoe UI Light")];
+                      make(12.0, 600, "Segoe UI"), make(44.0, 300, "Segoe UI Light")];
         let (wd, ht) = ((W as f32 * self.s).round() as i32, (HT as f32 * self.s).round() as i32);
         self.size = (wd, ht);
         if self.dc.is_null() { self.dc = CreateCompatibleDC(null_mut()); }
@@ -415,7 +419,8 @@ impl App {
             if on { self.dot(g, cx, cy, self.px(9.0), 0xff000000 | ACCENT); self.dot(g, cx, cy, self.px(3.6), 0xffffffff); } else { self.dot(g, cx, cy, self.px(9.0), 0x30ffffff); self.dot(g, cx, cy, self.px(7.6), 0xff1a2338); }
             GdiFlush();
             let p = &self.places[i];
-            self.text(F_ICON, p.icon, self.rect(l + 14, y, l + 50, y + 62), if on { 0xffffff } else { 0x9db8ea }, 0x25);
+            icons::draw(g, p.icon, self.px((l + 20) as f32), self.px((y + 19) as f32), self.px(24.0), if on { 0xffffff } else { 0x9db8ea });
+            GdiFlush();
             let here = p.folder.as_deref().map(target);
             let has = here.as_deref().is_some_and(installed);
             self.text(F_BOLD, p.name, self.rect(l + 62, y + 9, r - 160, y + 32), TEXT, 0x24);
@@ -474,7 +479,8 @@ impl App {
         let (rc, hot) = (self.rect(l, 130, r, 186), self.hot == Act::Folder);
         self.block(g, rc, 10.0, if hot { 0x703a78e0 } else { 0x553a78e0 }, 0xff000000 | ACCENT, 1.6);
         GdiFlush();
-        self.text(F_ICON, "\u{ED25}", self.rect(l + 12, 130, l + 48, 186), 0xffffff, 0x25);
+        icons::draw(g, icons::FOLDER, self.px((l + 18) as f32), self.px(146.0), self.px(24.0), 0xffffff);
+        GdiFlush();
         let (one, two, friendly) = spot(&self.dir, &self.places);
         if two.is_empty() { self.text(F_BOLD, &one, self.rect(l + 58, 130, r - 12, 186), 0xffffff, 0x4024); }
         else {
@@ -483,13 +489,14 @@ impl App {
         }
         self.hits.push((rc, Act::Folder));
         self.text(F_BODY, "What is inside:", self.rect(l, 206, r, 230), MUTED, 0x24);
-        let rows = [("\u{E768}", "Orbit4.exe", "Open this to start Orbit4"), ("\u{F12B}", "firmware", "Put the decrypted dump from your own PS4 here"),
-                    ("\u{E7FC}", "games", "Drop .pkg files here while Orbit4 is open"), ("\u{E736}", "README.md", "The full setup guide")];
+        let rows = [(icons::PLAY, "Orbit4.exe", "Open this to start Orbit4"), (icons::CHIP, "firmware", "Put the decrypted dump from your own PS4 here"),
+                    (icons::GAMEPAD, "games", "Drop .pkg files here while Orbit4 is open"), (icons::BOOK, "README.md", "The full setup guide")];
         for (i, (icon, name, what)) in rows.iter().enumerate() {
             let y = 236 + i as i32 * 54;
             self.block(g, self.rect(l, y, r, y + 47), 8.0, 0x12ffffff, 0, 0.0);
             GdiFlush();
-            self.text(F_ICON, icon, self.rect(l + 12, y, l + 48, y + 47), 0x9db8ea, 0x25);
+            icons::draw(g, icon, self.px((l + 19) as f32), self.px(y as f32 + 12.5), self.px(22.0), 0x9db8ea);
+            GdiFlush();
             self.text(F_BOLD, name, self.rect(l + 58, y, l + 170, y + 47), TEXT, 0x24);
             self.text(F_SMALL, what, self.rect(l + 170, y, r - 10, y + 47), MUTED, 0x24);
         }
@@ -581,10 +588,10 @@ fn places(me: &Path) -> Vec<Place> {
     let temp = fs::canonicalize(std::env::temp_dir()).unwrap_or_default();
     let here = (!fs::canonicalize(me).is_ok_and(|p| p.starts_with(&temp))).then(|| me.to_path_buf());
     let mut v: Vec<Place> = Vec::new();
-    for (icon, name, folder) in [("\u{E7F4}", "Desktop", desktop), ("\u{E896}", "Downloads", downloads), ("\u{F12B}", "Same folder as this installer", here)] {
+    for (icon, name, folder) in [(icons::MONITOR, "Desktop", desktop), (icons::DOWNLOAD, "Downloads", downloads), (icons::FOLDER, "Same folder as this installer", here)] {
         if folder.as_ref().is_some_and(|f| f.is_dir() && !v.iter().any(|p| p.folder.as_ref() == Some(f))) { v.push(Place { icon, name, folder }); }
     }
-    v.push(Place { icon: "\u{E712}", name: "Another folder...", folder: None });
+    v.push(Place { icon: icons::MORE, name: "Another folder...", folder: None });
     v
 }
 
@@ -607,7 +614,7 @@ unsafe fn window(me: &Path, list: &'static List) {
     let sel = places.iter().position(has).or_else(|| places.iter().position(|p| p.folder.as_deref() == Some(me))).unwrap_or(0).min(last);
     let mut app = Box::new(App {
         hwnd: h, s: dpi as f32 / 96.0, list, places, sel, page: Page::Choose, since: Instant::now(), born: Instant::now(), hot: Act::None, hits: vec![],
-        error: None, dir: PathBuf::new(), update: false, room: None, shown: 0.0, dc: null_mut(), bmp: null_mut(), bits: null_mut(), back: vec![], size: (0, 0), fonts: [null_mut(); 8],
+        error: None, dir: PathBuf::new(), update: false, room: None, shown: 0.0, dc: null_mut(), bmp: null_mut(), bits: null_mut(), back: vec![], size: (0, 0), fonts: [null_mut(); 7],
     });
     app.setup();
     if app.places[sel].folder.is_some() { app.look(); }

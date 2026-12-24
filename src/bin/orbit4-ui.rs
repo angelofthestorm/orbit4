@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "../icons.rs"]
+#[allow(dead_code)]
+mod icons;
+
 type H = *mut c_void;
 type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
 
@@ -47,6 +51,7 @@ extern "system" {
     fn DispatchMessageW(m: *const [u64; 6]) -> isize;
     fn PostQuitMessage(code: i32);
     fn LoadCursorW(i: H, n: usize) -> H;
+    fn LoadIconW(i: H, n: usize) -> H;
     fn SetCursor(c: H) -> H;
     fn ShowWindow(h: H, c: i32) -> i32;
     fn InvalidateRect(h: H, r: *const Rect, erase: i32) -> i32;
@@ -166,13 +171,19 @@ const ERR: u32 = 0xff7b72;
 const WARN: u32 = 0xf2c14e;
 const OK: u32 = 0x56d364;
 
+fn tested(id: &str) -> Option<Compat> {
+    include_str!("../../COMPATIBILITY.md").lines().find_map(|l| {
+        let c: Vec<&str> = l.split('|').map(str::trim).collect();
+        if c.len() > 5 && c[2] == id { Compat::parse(c[4]) } else { None }
+    })
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Compat { Playable, Ingame, Intro, Loadable, Nothing, Untested }
 impl Compat {
     const ALL: [Compat; 6] = [Compat::Playable, Compat::Ingame, Compat::Intro, Compat::Loadable, Compat::Nothing, Compat::Untested];
-    fn name(self) -> &'static str { ["Playable", "Ingame", "Intro", "Loadable", "Nothing", "Untested"][self as usize] }
+    fn name(self) -> &'static str { ["Playable", "In game", "Intro", "Loadable", "Nothing", "Untested"][self as usize] }
     fn color(self) -> u32 { [OK, WARN, 0xf08c3a, 0x5aa9e6, ERR, DIM][self as usize] }
-    fn parse(s: &str) -> Option<Compat> { Compat::ALL.into_iter().find(|c| c.name().eq_ignore_ascii_case(s)) }
+    fn parse(s: &str) -> Option<Compat> { Compat::ALL.into_iter().find(|c| c.name().replace(' ', "").eq_ignore_ascii_case(&s.replace(' ', ""))) }
 }
 struct Game {
     id: String, title: String, version: String, category: String, firmware: String, size: u64,
@@ -272,9 +283,9 @@ struct App {
     cfg: Vec<(String, String)>, played: Vec<(String, String)>, compat: Vec<(String, String)>,
     run: Option<Running>, stopped: bool, notice: Option<Notice>,
     inst: Option<Running>, inst_stopped: bool, queue: Vec<String>, auto: Seen, done: Seen, seen: Seen, ticks: u32,
-    fonts: [H; 8], gdip: bool, last_status: String, pics: Vec<((PathBuf, i32, i32), H)>,
+    fonts: [H; 6], gdip: bool, last_status: String, pics: Vec<((PathBuf, i32, i32), H)>,
 }
-const F_BODY: usize = 0; const F_BOLD: usize = 1; const F_ICON: usize = 2; const F_MONO: usize = 3; const F_SMALL: usize = 4; const F_TITLE: usize = 5; const F_HEAD: usize = 6; const F_ICON_BIG: usize = 7;
+const F_BODY: usize = 0; const F_BOLD: usize = 1; const F_MONO: usize = 2; const F_SMALL: usize = 3; const F_TITLE: usize = 4; const F_HEAD: usize = 5;
 
 static CONSOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static DIRTY: AtomicBool = AtomicBool::new(true);
@@ -338,15 +349,15 @@ impl App {
     fn fonts(&mut self) {
         for f in self.fonts { if !f.is_null() { unsafe { DeleteObject(f); } } }
         let mk = |size: i32, weight: i32, face: &str| unsafe { CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr()) };
-        self.fonts = [mk(self.px(14), 400, "Segoe UI"), mk(self.px(14), 600, "Segoe UI"), mk(self.px(16), 400, "Segoe MDL2 Assets"), mk(self.px(13), 400, "Consolas"),
-                      mk(self.px(12), 400, "Segoe UI"), mk(self.px(24), 600, "Segoe UI"), mk(self.px(17), 600, "Segoe UI"), mk(self.px(34), 400, "Segoe MDL2 Assets")];
+        self.fonts = [mk(self.px(14), 400, "Segoe UI"), mk(self.px(14), 600, "Segoe UI"), mk(self.px(13), 400, "Consolas"),
+                      mk(self.px(12), 400, "Segoe UI"), mk(self.px(24), 600, "Segoe UI"), mk(self.px(17), 600, "Segoe UI")];
     }
     fn setting(&self, k: &str) -> Option<&str> { get(&self.cfg, k) }
     fn set(&mut self, k: &str, v: &str) { set_kv(&mut self.cfg, k, v.into()); self.save_cfg(); }
     fn renderer(&self) -> &str { self.setting("renderer").unwrap_or("gpu") }
     fn compat_of(&self, g: &Game) -> Compat {
         if let Some(c) = get(&self.compat, &g.id).and_then(Compat::parse) { return c; }
-        match g.id.as_str() { "CUSA00744" | "CUSA50059" => Compat::Ingame, _ => Compat::Untested }
+        tested(&g.id).unwrap_or(Compat::Untested)
     }
     fn played(&self, id: &str) -> (u64, u64) {
         let v = get(&self.played, id).unwrap_or("0 0");
@@ -533,10 +544,10 @@ impl App {
         };
         if let Some(c) = bg { round(p, r, self.px(6), c); }
         let font = self.fonts[if look == Look::Quiet { F_BODY } else { F_BOLD }];
-        let iw = if icon.is_empty() { 0 } else { self.px(16) };
+        let iw = if icon.is_empty() { 0 } else { self.px(18) };
         let gap = if icon.is_empty() || label.is_empty() { 0 } else { self.px(8) };
         let x = r.l + (r.w() - iw - gap - width(p.dc, font, label)).max(0) / 2;
-        text(p.dc, self.fonts[F_ICON], icon, Rect { l: x, r: x + iw + 4, ..r }, fg, 0);
+        if !icon.is_empty() { mark(p, icon, Rect { r: x + iw, l: x, ..r }, iw, fg); }
         text(p.dc, font, label, Rect { l: x + iw + gap, r: r.r - self.px(4), ..r }, fg, 0);
         if on { self.hits.push((r, act)); }
     }
@@ -552,14 +563,15 @@ impl App {
         let r = Rect { l: 0, t: 0, r: self.rail(), b: c.b };
         fill(p.dc, r, SIDE);
         self.hits.push((r, Act::None));
-        text(p.dc, self.fonts[F_HEAD], "Orbit4", Rect { l: self.px(22), t: 0, r: r.r, b: self.head() }, TEXT, 0);
-        for (i, (page, icon, name)) in [(Page::Library, "\u{E7FC}", "Library"), (Page::Settings, "\u{E713}", "Settings"), (Page::Controls, "\u{E765}", "Controls"), (Page::Log, "\u{E9D9}", "Log")].into_iter().enumerate() {
+        icons::logo(p.g, self.px(19) as f32, (self.head() - self.px(28)) as f32 / 2.0, self.px(28) as f32);
+        text(p.dc, self.fonts[F_HEAD], "Orbit4", Rect { l: self.px(56), t: 0, r: r.r, b: self.head() }, TEXT, 0);
+        for (i, (page, icon, name)) in [(Page::Library, icons::LIBRARY, "Library"), (Page::Settings, icons::SETTINGS, "Settings"), (Page::Controls, icons::GAMEPAD, "Controls"), (Page::Log, icons::LOG, "Log")].into_iter().enumerate() {
             let y = self.head() + i as i32 * self.px(44);
             let b = Rect { l: self.px(10), t: y, r: r.r - self.px(10), b: y + self.px(40) };
             let (now, hot) = (self.page == page, self.hot == Act::Nav(page));
             if now || hot { round(p, b, self.px(6), if now { 0x1c2434 } else { 0x161b26 }); }
             if now { round(p, Rect { l: b.l, t: b.t + self.px(10), r: b.l + self.px(3), b: b.b - self.px(10) }, self.px(1), ACCENT); }
-            text(p.dc, self.fonts[F_ICON], icon, Rect { l: b.l + self.px(14), ..b }, if now { ACCENT } else { MUTED }, 0);
+            mark(p, icon, Rect { l: b.l + self.px(13), r: b.l + self.px(33), ..b }, self.px(20), if now { ACCENT } else { MUTED });
             text(p.dc, self.fonts[if now { F_BOLD } else { F_BODY }], name, Rect { l: b.l + self.px(42), ..b }, if now { TEXT } else { MUTED }, 0);
             self.hits.push((b, Act::Nav(page)));
         }
@@ -598,7 +610,7 @@ impl App {
         text(p.dc, self.fonts[F_HEAD], &if self.search.is_empty() { format!("Games  ({n})") } else { format!("Results for \u{201C}{}\u{201D}  ({n})", self.search) }, Rect { l, t: gt - self.px(36), r, b: gt - self.px(8) }, TEXT, 0);
         if n == 0 {
             let (m1, m2) = if self.search.is_empty() { ("No games yet", "Drop .pkg files or folders on this window, or choose Add games.") } else { ("Nothing found", "No installed game has that name or serial. Press Esc to clear the search.") };
-            text(p.dc, self.fonts[F_ICON_BIG], if self.search.is_empty() { "\u{E7FC}" } else { "\u{E721}" }, Rect { l, t: gt + self.px(36), r, b: gt + self.px(84) }, DIM, 1);
+            mark(p, if self.search.is_empty() { icons::GAMEPAD } else { icons::SEARCH }, Rect { l, t: gt + self.px(36), r, b: gt + self.px(84) }, self.px(44), DIM);
             text(p.dc, self.fonts[F_HEAD], m1, Rect { l, t: gt + self.px(92), r, b: gt + self.px(120) }, TEXT, 1);
             text(p.dc, self.fonts[F_BODY], m2, Rect { l, t: gt + self.px(122), r, b: gt + self.px(146) }, MUTED, 1);
         }
@@ -631,13 +643,13 @@ impl App {
                 let cover = Rect { b: r.t + isz, ..r };
                 if hot || sel { round(p, r.grow(self.px(6)), self.px(10), if sel { 0x1b2740 } else { 0x171c27 }); }
                 let img = self.pic(&icon, isz, isz);
-                if img.is_null() { round(p, cover, self.px(8), 0x1d2432); text(p.dc, self.fonts[F_ICON_BIG], "\u{E7FC}", cover, DIM, 1); } else { picture(p, img, cover, self.px(8)); }
+                if img.is_null() { round(p, cover, self.px(8), 0x1d2432); mark(p, icons::GAMEPAD, cover, self.px(44), DIM); } else { picture(p, img, cover, self.px(8)); }
                 if prog.is_some() || bad {
                     shade(p, cover, self.px(8), 0xa8);
                     if let Some(q) = &prog {
                         text(p.dc, self.fonts[F_TITLE], &format!("{:.0}%", (q.done as f64 / q.total.max(1) as f64 * 100.0).floor()), cover, 0xffffff, 1);
                         self.meter(p, Rect { l: cover.l + self.px(14), t: cover.b - self.px(20), r: cover.r - self.px(14), b: cover.b - self.px(14) }, q.done as f64 / q.total.max(1) as f64);
-                    } else { text(p.dc, self.fonts[F_ICON_BIG], "\u{E7BA}", cover, WARN, 1); }
+                    } else { mark(p, icons::WARNING, cover, self.px(44), WARN); }
                 }
                 if sel { ring(p, cover, self.px(8), ACCENT, self.px(2)); }
                 text(p.dc, self.fonts[F_BOLD], &title, Rect { t: cover.b + self.px(8), b: cover.b + self.px(30), ..r }, TEXT, 0);
@@ -646,7 +658,7 @@ impl App {
                 if hot || sel { round(p, r, self.px(8), if sel { 0x1b2740 } else { 0x171c27 }); }
                 let ic = Rect { l: r.l + self.px(6), t: r.t + self.px(6), r: r.l + self.px(50), b: r.b - self.px(6) };
                 let img = self.pic(&icon, ic.w(), ic.h());
-                if img.is_null() { round(p, ic, self.px(5), 0x1d2432); text(p.dc, self.fonts[F_ICON], "\u{E7FC}", ic, DIM, 1); } else { picture(p, img, ic, self.px(5)); }
+                if img.is_null() { round(p, ic, self.px(5), 0x1d2432); mark(p, icons::GAMEPAD, ic, self.px(22), DIM); } else { picture(p, img, ic, self.px(5)); }
                 let mut x = r.r;
                 for (c, _, cw) in cols {
                     if x - self.px(cw) < l + self.px(220) { continue; }
@@ -667,20 +679,20 @@ impl App {
         let c = self.client();
         let (y0, y1) = (self.px(18), self.px(54));
         let add = Rect { l: c.r - self.px(24 + 126), t: y0, r: c.r - self.px(24), b: y1 };
-        self.button(p, add, "\u{E710}", "Add games", Act::Cmd(C_INSTALL), Look::Primary, self.enabled(C_INSTALL));
+        self.button(p, add, icons::PLUS, "Add games", Act::Cmd(C_INSTALL), Look::Primary, self.enabled(C_INSTALL));
         let list = Rect { l: add.l - self.px(12 + 36), r: add.l - self.px(12), ..add };
         let grid = Rect { l: list.l - self.px(38), r: list.l - self.px(2), ..add };
         let on = self.grid;
-        self.button(p, grid, "\u{E80A}", "", Act::Cmd(C_GRID), if on { Look::Chosen } else { Look::Plain }, true);
-        self.button(p, list, "\u{E8FD}", "", Act::Cmd(C_LIST), if on { Look::Plain } else { Look::Chosen }, true);
+        self.button(p, grid, icons::GRID, "", Act::Cmd(C_GRID), if on { Look::Chosen } else { Look::Plain }, true);
+        self.button(p, list, icons::LIST, "", Act::Cmd(C_LIST), if on { Look::Plain } else { Look::Chosen }, true);
         let sort = Rect { l: grid.l - self.px(12 + 132), r: grid.l - self.px(12), ..add };
         let name = SORTS.iter().find(|s| s.0 == self.sort.0).map_or("Version", |s| s.1);
-        self.button(p, sort, "\u{E8CB}", name, Act::Cmd(C_SORT), Look::Plain, true);
+        self.button(p, sort, icons::SORT, name, Act::Cmd(C_SORT), Look::Plain, true);
         let sr = Rect { r: sort.l - self.px(12), l: (sort.l - self.px(12 + 250)).max(self.rail() + self.px(130)), ..add };
         let typing = self.focus == Focus::Search;
         round(p, sr, self.px(6), 0x0b0e14);
         ring(p, sr, self.px(6), if typing { ACCENT } else if self.hot == Act::Search { 0x4a5570 } else { LINE }, self.px(1).max(1));
-        text(p.dc, self.fonts[F_ICON], "\u{E721}", Rect { l: sr.l + self.px(11), ..sr }, MUTED, 0);
+        mark(p, icons::SEARCH, Rect { l: sr.l + self.px(10), r: sr.l + self.px(28), ..sr }, self.px(18), MUTED);
         let tx = Rect { l: sr.l + self.px(36), r: sr.r - self.px(8), ..sr };
         if self.search.is_empty() && !typing { text(p.dc, self.fonts[F_BODY], "Search games", tx, MUTED, 0); }
         else { text(p.dc, self.fonts[F_BODY], &format!("{}{}", self.search, if typing { "|" } else { "" }), tx, TEXT, 0); }
@@ -699,7 +711,7 @@ impl App {
         let (art, bad) = (if gm.art.as_os_str().is_empty() { gm.icon.clone() } else { gm.art.clone() }, gm.broken.is_some());
         let ar = Rect { b: d.t + dw * 9 / 16, ..d };
         let img = self.pic(&art, ar.w(), ar.h());
-        if img.is_null() { fill(p.dc, ar, 0x1d2432); text(p.dc, self.fonts[F_ICON_BIG], "\u{E7FC}", ar, DIM, 1); } else { GdipDrawImageRectI(p.g, img, ar.l, ar.t, ar.w(), ar.h()); }
+        if img.is_null() { fill(p.dc, ar, 0x1d2432); mark(p, icons::GAMEPAD, ar, self.px(44), DIM); } else { GdipDrawImageRectI(p.g, img, ar.l, ar.t, ar.w(), ar.h()); }
         let (l, r) = (d.l + self.px(20), d.r - self.px(20));
         let mut y = ar.b + self.px(16);
         y += wrap(p.dc, self.fonts[F_HEAD], &title, Rect { l, t: y, r, b: y + self.px(48) }, TEXT).min(self.px(48)) + self.px(14);
@@ -712,15 +724,15 @@ impl App {
             let f = q.done as f64 / q.total.max(1) as f64;
             text(p.dc, self.fonts[F_BOLD], &format!("Installing  {:.0}%", (f * 100.0).floor()), Rect { b: b.t + self.px(24), ..b }, TEXT, 0);
             self.meter(p, Rect { t: b.t + self.px(30), b: b.t + self.px(36), ..b }, f);
-        } else if running { self.button(p, b, "\u{E71A}", "Stop", Act::Cmd(C_STOP), Look::Plain, true); }
+        } else if running { self.button(p, b, icons::STOP, "Stop", Act::Cmd(C_STOP), Look::Plain, true); }
         else if bad {
-            self.button(p, b, "\u{E896}", "Finish installing", Act::Cmd(C_FINISH), Look::Primary, self.enabled(C_FINISH));
+            self.button(p, b, icons::DOWNLOAD, "Finish installing", Act::Cmd(C_FINISH), Look::Primary, self.enabled(C_FINISH));
             hint = Some(("Its installation was interrupted, so files are missing and it cannot start. Install it again to complete it.", WARN));
         } else {
-            self.button(p, b, "\u{E768}", "Play", Act::Cmd(C_START), Look::Primary, self.enabled(C_START));
+            self.button(p, b, icons::PLAY, "Play", Act::Cmd(C_START), Look::Primary, self.enabled(C_START));
             if let Some(x) = &self.run { hint = Some((if x.id.as_deref() == Some("NPXS20001") { "The home menu is running: start the game there, or stop it first." } else { "Stop what is running first." }, MUTED)); }
         }
-        self.button(p, more, "\u{E712}", "", Act::Cmd(C_MORE), Look::Plain, true);
+        self.button(p, more, icons::MORE, "", Act::Cmd(C_MORE), Look::Plain, true);
         y = b.b + self.px(14);
         if let Some((s, k)) = hint { y += wrap(p.dc, self.fonts[F_BODY], s, Rect { l, t: y, r, b: y + self.px(80) }, k) + self.px(12); }
         let (last, secs) = self.played(&id);
@@ -797,7 +809,7 @@ impl App {
         if one { text(p.dc, self.fonts[F_BODY], &s, t, TEXT, 0); } else { wrap(p.dc, self.fonts[F_BODY], &s, Rect { t: r.t + self.px(12), b: r.b - self.px(8), ..t }, TEXT); }
         let mid = (r.t + r.b) / 2;
         let x = Rect { l: r.r - self.px(42), t: mid - self.px(16), r: r.r - self.px(10), b: mid + self.px(16) };
-        self.button(p, x, "\u{E711}", "", Act::Dismiss, Look::Quiet, true);
+        self.button(p, x, icons::CLOSE, "", Act::Dismiss, Look::Quiet, true);
         if let Some((label, act)) = button { self.button(p, Rect { l: x.l - self.px(8) - bw, r: x.l - self.px(8), ..x }, "", label, act, Look::Plain, true); }
     }
     unsafe fn settings(&mut self, p: Pen) {
@@ -927,7 +939,7 @@ impl App {
             self.button(p, r, "", name, Act::LogTab(k), if on { Look::Chosen } else { Look::Plain }, true);
             x = r.r + self.px(4);
         }
-        self.button(p, Rect { l: c.r - self.px(24 + 130), t: self.px(18), r: c.r - self.px(24), b: self.px(54) }, "\u{E8A5}", "Open log file", Act::Cmd(C_LOGFILE), Look::Plain, true);
+        self.button(p, Rect { l: c.r - self.px(24 + 130), t: self.px(18), r: c.r - self.px(24), b: self.px(54) }, icons::OPEN, "Open log file", Act::Cmd(C_LOGFILE), Look::Plain, true);
     }
     fn redraw(&self) { unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0); } }
     fn go(&mut self, page: Page) { if self.page != page { self.page = page; self.scroll = 0; self.log_scroll = 0; } self.redraw(); }
@@ -1320,6 +1332,7 @@ unsafe fn path(r: Rect, rad: i32) -> H {
     GdipClosePathFigure(p);
     p
 }
+unsafe fn mark(p: Pen, icon: &str, r: Rect, size: i32, c: u32) { icons::draw(p.g, icon, (r.l + (r.w() - size) / 2) as f32, (r.t + (r.h() - size) / 2) as f32, size as f32, c); }
 unsafe fn fill_path(p: Pen, r: Rect, rad: i32, brush: H) { let q = path(r, rad); GdipFillPath(p.g, brush, q); GdipDeletePath(q); GdipDeleteBrush(brush); }
 unsafe fn tint(p: Pen, r: Rect, rad: i32, argb: u32) { let mut b = null_mut(); GdipCreateSolidFill(argb, &mut b); fill_path(p, r, rad, b); }
 unsafe fn round(p: Pen, r: Rect, rad: i32, c: u32) { if p.g.is_null() { fill(p.dc, r, c); } else { tint(p, r, rad, 0xff00_0000 | c); } }
@@ -1555,7 +1568,7 @@ fn main() {
         let cfg = read_kv(&root.join("config/settings.txt"));
         let inst = GetModuleHandleW(null_mut());
         let class = w("Orbit4Window");
-        RegisterClassW(&WndClass { style: 0x8 | 0x3, proc_: wndproc, extra: [0, 0], inst, icon: null_mut(), cursor: LoadCursorW(null_mut(), 32512), brush: null_mut(), menu: null_mut(), name: class.as_ptr() });
+        RegisterClassW(&WndClass { style: 0x8 | 0x3, proc_: wndproc, extra: [0, 0], inst, icon: LoadIconW(inst, 1), cursor: LoadCursorW(null_mut(), 32512), brush: null_mut(), menu: null_mut(), name: class.as_ptr() });
         let hwnd = CreateWindowExW(0, class.as_ptr(), w(&format!("Orbit4 {}", env!("CARGO_PKG_VERSION"))).as_ptr(), 0x00CF_0000,
                                    0x8000_0000u32 as i32, 0x8000_0000u32 as i32, 1400, 820, null_mut(), null_mut(), inst, null_mut());
         if hwnd.is_null() { message(null_mut(), &format!("The window cannot be made (error {}).", GetLastError()), 0x10); return; }
@@ -1572,7 +1585,7 @@ fn main() {
             log_tab: 0, log_scroll: 0, logfile: vec![], log_pos: 0, log_len: 0,
             played: read_kv(&root.join("config/played.txt")), compat: read_kv(&root.join("config/compat.txt")), cfg,
             run: None, stopped: false, notice: None, inst: None, inst_stopped: false, queue: vec![], auto: vec![], done: read_kv(&root.join("config/installed-packages.txt")), seen: vec![], ticks: 0,
-            fonts: [null_mut(); 8], gdip, last_status: String::new(), pics: vec![],
+            fonts: [null_mut(); 6], gdip, last_status: String::new(), pics: vec![],
         });
         let a = app();
         a.fonts();
