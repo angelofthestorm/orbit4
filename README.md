@@ -2,6 +2,10 @@
 
 An experimental PS4 emulator for Windows, written in Rust with no external dependencies. It boots the PS4 home menu and runs a small number of games from it.
 
+![The PS4 home menu running in Orbit4](docs/home-menu.png)
+
+*The PS4 home menu running in Orbit4, with one installed game.*
+
 Orbit4 is not affiliated with or endorsed by Sony Interactive Entertainment. It does not include firmware, games or any other Sony files. You need to supply your own, from hardware and games you own.
 
 ## What works
@@ -28,18 +32,118 @@ Only these three have been tested. Expect other games to have problems. Speeds w
 - Packages bought from the PlayStation Store. They are encrypted for one console. Only fake-signed packages can be installed.
 - `.pup` update files. The firmware has to be a decrypted dump.
 
-## Setup
+## Getting the home menu running
 
-You need 64-bit Windows, a Direct3D 11 graphics card, [Python 3](https://www.python.org/downloads/) for one setup step, and a decrypted dump of your own console's `system`, `system_ex` and `preinst` folders. Development was done with system software 12.02; other versions are untested.
+### What you need
 
-1. Unpack the release and copy the three dumped folders into a folder named `firmware` beside `Orbit4.exe`.
-2. Open a terminal in the Orbit4 folder and create the storage of a new console from your firmware:
+- 64-bit Windows, a processor with AVX2 and a graphics card with Direct3D 11
+- [Python 3](https://www.python.org/downloads/), used once in step 3. Tick **Add python.exe to PATH** in its installer
+- About 1.2 GB of free space for the firmware, plus room for your games
+- A decrypted firmware dump from your own PS4
 
-   ```powershell
-   python tools\make_appdb.py firmware factory\fs\system\priv\mms\app.db factory
-   ```
+Development was done with system software **12.02**. Other versions are untested, and the menu may not start with them.
 
-3. Start `Orbit4.exe` and choose **Start PS4**. The first boot runs the console's first-time setup.
+### 1. Dump the firmware from your console
+
+Copy these three folders from your PS4, keeping their structure:
+
+| Folder | Approximate size |
+|---|---|
+| `system` | 670 MB |
+| `system_ex` | 370 MB |
+| `preinst` | 65 MB |
+
+The program files must be **decrypted** while they are copied. The FTP server in GoldHEN can do this. A `.pup` update file cannot be used, because its contents are encrypted.
+
+These files must exist in the dump:
+
+```text
+system\common\lib\
+system\vsh\SceShellCore.elf
+system_ex\app\NPXS20001\eboot.bin
+```
+
+`NPXS20001` is the home menu itself.
+
+### 2. Put the firmware in place
+
+Unpack the Orbit4 release into a folder you can write to, not `Program Files`. Create a folder named `firmware` beside `Orbit4.exe` and copy the three folders into it:
+
+```text
+Orbit4-0.2.0-windows-x64\
+    Orbit4.exe
+    bin\
+    factory\
+    firmware\
+        preinst\
+        system\
+        system_ex\
+    games\
+    tools\
+```
+
+You can also open `Orbit4.exe` and use **Settings > Firmware > Choose dump...**, which checks the dump and copies it for you.
+
+### 3. Create the console's storage
+
+The menu needs the databases a new console has. This step makes them from your firmware. Open a terminal in the Orbit4 folder (right-click an empty area in the folder and choose **Open in Terminal**) and run:
+
+```powershell
+python tools\make_appdb.py firmware factory\fs\system\priv\mms\app.db factory
+```
+
+It should print a line that includes `36 system apps` and `7 tiles`. The numbers can differ on other firmware versions. You only need to do this once.
+
+### 4. Start the menu
+
+Open `Orbit4.exe` and choose **Start PS4**, or press Ctrl+B. The first screen takes around 25 seconds to appear.
+
+### 5. Go through first-time setup
+
+The first start is the same as on a new console:
+
+1. When asked to connect a controller, press the **PS button**: **P** on the keyboard, or the Guide button on an Xbox controller.
+2. Choose a language, then **Next** on the welcome screen.
+3. Choose **Skip** on the PlayStation Camera screen.
+4. Set the time zone, date and power settings.
+5. Read the user agreement and choose whether to accept it. Setup does not continue unless you accept.
+6. Follow the remaining screens. If you are offered a PlayStation Network sign-in, skip it. It does not work in Orbit4.
+
+To go straight to the home screen on later starts, turn on **Settings > Skip sign-in** in Orbit4.
+
+### Controls
+
+Xbox and PlayStation controllers work when plugged in. With the emulator's window in front, the keyboard works too:
+
+| PS4 | Keyboard |
+|---|---|
+| D-pad | Arrow keys |
+| Cross | Enter or Space |
+| Circle | Esc or Backspace |
+| Square / Triangle | S / D |
+| L1 / R1 | Q / E |
+| L2 / R2 | 1 / 3 |
+| Left stick | I J K L |
+| Options / Share | O / H |
+| Touchpad | T |
+| PS button (hold for the quick menu) | P or Home |
+
+The full list is on Orbit4's **Controls** page.
+
+### If the menu does not start
+
+| Problem | What to do |
+|---|---|
+| `factory/fs cannot be copied` | Step 3 has not been done, or was run in another folder |
+| `python` is not recognized | Install Python with **Add python.exe to PATH** ticked, then open a new terminal |
+| `No such file or directory` in step 3 | The dump is incomplete, or `firmware` has an extra folder inside it. `firmware\system` must exist directly |
+| `subsection not found` in step 3 | `SceShellCore.elf` is encrypted or from a different firmware version |
+| "The home menu's program in that folder is still encrypted" | Dump the firmware again with decryption turned on |
+| Nothing responds to the keyboard | Click the emulator's window, then press **P** |
+| Pictures look wrong | Try **Settings > Renderer > Software**. It is much slower |
+| A game is missing from the home screen | Use **Settings > Home screen > Update list** |
+
+Orbit4's **Log** page shows what happened, and the full log is `runtime\orbit4.log`. To start over, use **Settings > Factory reset**. It moves the old state to a separate folder and keeps your games.
 
 ## Installing packages
 
