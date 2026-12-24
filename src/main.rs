@@ -18,6 +18,7 @@ mod managed;
 mod mem;
 mod net;
 mod nid;
+mod offer;
 mod registry;
 mod sound;
 mod splash;

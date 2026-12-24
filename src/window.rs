@@ -72,9 +72,11 @@ unsafe extern "system" fn handle(h: *mut c_void, m: u32, w: usize, l: isize) -> 
         0x100 | 0x101 if crate::pad::key(w, m == 0x100) => 0,
         0x08 => { crate::pad::release_keys(); 0 }
         0xff => { crate::pad::raw(l); DefWindowProcW(h, m, w, l) }
+        0x03 | 0x05 => { crate::offer::place(h); DefWindowProcW(h, m, w, l) }
         0x14 => 1,
         0x113 => {
             static LAST: AtomicU64 = AtomicU64::new(0);
+            crate::offer::tick(h);
             let n = FRAMES.load(Relaxed);
             let fps = n - LAST.swap(n, Relaxed);
             let draws = crate::gpu::GPU.try_lock().ok().and_then(|g| g.as_ref().map(|g| g.draws)).unwrap_or(0);

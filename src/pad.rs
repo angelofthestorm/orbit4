@@ -49,7 +49,8 @@ pub fn release_keys() { set(0, REST); }
 fn forward(always: bool) {
     static LAST: Mutex<(u32, [u8; 4], [u8; 2])> = Mutex::new((0, [128; 4], [0; 2]));
     if crate::shell::GAME.load(Relaxed) { return; }
-    let s = now();
+    let mut s = now();
+    if s.buttons & crate::offer::BUTTON != 0 && crate::offer::shown() { crate::offer::accept(); s.buttons &= !crate::offer::BUTTON; }
     let k = (s.buttons, s.sticks, s.triggers);
     let mut l = LAST.lock().unwrap();
     if *l == k && !always { return; }

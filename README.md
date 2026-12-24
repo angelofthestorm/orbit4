@@ -68,10 +68,21 @@ The [Releases page](https://github.com/angelofthestorm/orbit4/releases) has two 
 
 | File | What it is |
 |---|---|
-| `Orbit4-0.2.4-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
-| `Orbit4-0.2.4-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
+| `Orbit4-0.2.5-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
+| `Orbit4-0.2.5-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
 
-Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data. To update, open a newer installer and choose the same place. Your firmware, games, users and saved data are kept. The installer does not update a portable copy's `source` folder, so download the new zip if you want the matching code.
+Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data.
+
+### Updates
+
+From 0.2.5 on, Orbit4 asks GitHub for a newer version each time it opens. When there is one:
+
+- **In the app**, choose **Get** in the sidebar or **Settings > Version > Update**
+- **In the PS4 menu**, press the **touchpad** or **T** while the message is on screen. The PS4 closes and the update starts
+
+Orbit4 downloads the portable zip from this repository's Releases page, compares it with the SHA-256 checksum GitHub lists, replaces its own programs and restarts. If anything goes wrong, your version is put back. Firmware, games, users and saved data are not touched, and an older `source` folder is kept as `source-<version>`. To stop the check, turn off **Settings > Look for updates**.
+
+From 0.2.4 and older, open the newest installer once and choose the same place.
 
 Orbit4 is not code-signed, so Windows may show "Windows protected your PC". Check that the file came from the Releases page, then choose **More info > Run anyway**.
 
@@ -170,7 +181,7 @@ The last command creates the installer and the portable zip in `release`. Run it
 Each release lists the SHA-256 of both files. To compare yours:
 
 ```powershell
-Get-FileHash Orbit4-0.2.4-windows-x64-portable.zip
+Get-FileHash Orbit4-0.2.5-windows-x64-portable.zip
 ```
 
 You can also read the code in the portable copy's `source` folder and build it yourself with `cargo build --release`. Your programs will not be identical to the released ones, because each build records its time, an ID and folder paths.

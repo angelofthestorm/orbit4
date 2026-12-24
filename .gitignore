@@ -3,6 +3,7 @@
 /firmware*/
 /runtime/
 /config/
+/update/
 /factory/*
 !/factory/README.txt
 /games/*

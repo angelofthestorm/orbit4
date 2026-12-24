@@ -15,6 +15,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[path = "../icons.rs"]
 #[allow(dead_code)]
 mod icons;
+#[path = "../crypto.rs"]
+#[allow(dead_code)]
+mod crypto;
+#[path = "../pkg_keys.rs"]
+#[allow(dead_code)]
+mod pkg_keys;
+#[path = "../update.rs"]
+mod update;
 
 type H = *mut c_void;
 type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
@@ -52,6 +60,9 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn LoadCursorW(i: H, n: usize) -> H;
     fn LoadIconW(i: H, n: usize) -> H;
+    fn LoadImageW(i: H, n: usize, kind: u32, w: i32, h: i32, flags: u32) -> H;
+    fn DestroyIcon(i: H) -> i32;
+    fn DrawIconEx(dc: H, x: i32, y: i32, icon: H, w: i32, h: i32, step: u32, brush: H, flags: u32) -> i32;
     fn SetCursor(c: H) -> H;
     fn ShowWindow(h: H, c: i32) -> i32;
     fn InvalidateRect(h: H, r: *const Rect, erase: i32) -> i32;
@@ -257,7 +268,7 @@ enum Focus { Content, Search, On(Act) }
 #[derive(Clone, Copy, PartialEq)]
 enum Look { Primary, Plain, Quiet, Chosen }
 #[derive(Clone, Copy, PartialEq)]
-enum Task { Title, Install, Firmware }
+enum Task { Title, Install, Firmware, Update }
 type Seen = Vec<(String, String)>;
 struct Running { job: H, label: String, id: Option<String>, task: Task, start: Instant, readers: Arc<AtomicUsize> }
 #[derive(Clone, Default)]
@@ -272,6 +283,7 @@ const C_LOGFILE: usize = 140; const C_SHOTS: usize = 141;
 const C_GRID: usize = 150; const C_LIST: usize = 151; const C_SORT: usize = 152; const C_MORE: usize = 153;
 const C_OPEN_GAME: usize = 170; const C_COPY_ID: usize = 171; const C_FINISH: usize = 172; const C_UNINSTALL: usize = 173;
 const C_COMPAT: usize = 180;
+const C_UPDATE: usize = 190; const C_CHECK: usize = 191; const C_AUTO: usize = 192; const C_NEWS: usize = 193; const C_STOP_UPD: usize = 194;
 const SORTS: [(usize, &str); 5] = [(1, "Name"), (7, "Last played"), (8, "Time played"), (6, "Size"), (9, "Status")];
 
 struct App {
@@ -283,7 +295,8 @@ struct App {
     cfg: Vec<(String, String)>, played: Vec<(String, String)>, compat: Vec<(String, String)>,
     run: Option<Running>, stopped: bool, notice: Option<Notice>,
     inst: Option<Running>, inst_stopped: bool, queue: Vec<String>, auto: Seen, done: Seen, seen: Seen, ticks: u32,
-    fonts: [H; 6], gdip: bool, last_status: String, pics: Vec<((PathBuf, i32, i32), H)>,
+    release: Option<update::Release>, up: Option<Running>, staged: Option<PathBuf>, up_lock: Option<update::Lock>, updates: bool, checking: bool,
+    logo: H, fonts: [H; 6], gdip: bool, last_status: String, pics: Vec<((PathBuf, i32, i32), H)>,
 }
 const F_BODY: usize = 0; const F_BOLD: usize = 1; const F_MONO: usize = 2; const F_SMALL: usize = 3; const F_TITLE: usize = 4; const F_HEAD: usize = 5;
 
@@ -292,6 +305,9 @@ static DIRTY: AtomicBool = AtomicBool::new(true);
 static PROG: Mutex<Option<Prog>> = Mutex::new(None);
 static INST_ERR: Mutex<Option<String>> = Mutex::new(None);
 static RELIST: AtomicBool = AtomicBool::new(false);
+static CHECKED: Mutex<Option<(Result<Option<update::Release>, String>, bool)>> = Mutex::new(None);
+static FETCHED: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+static WANTED: AtomicBool = AtomicBool::new(false);
 static COPIED: AtomicUsize = AtomicUsize::new(0);
 fn say(s: &str) {
     let mut c = CONSOLE.lock().unwrap();
@@ -302,6 +318,7 @@ fn say(s: &str) {
 }
 fn heard(l: &str) {
     if l == "@finished" { COMPLETE.store(true, Relaxed); }
+    else if l == "@update" { WANTED.store(true, Relaxed); }
     else if let Some(r) = l.strip_prefix("@package ") {
         let v: Vec<&str> = r.splitn(4, ' ').collect();
         if let [at, of, id, name] = v[..] {
@@ -347,6 +364,7 @@ fn packages(dir: &Path, depth: u32, out: &mut Seen) {
 impl App {
     fn px(&self, v: i32) -> i32 { (v as f32 * self.s).round() as i32 }
     fn fonts(&mut self) {
+        unsafe { if !self.logo.is_null() { DestroyIcon(self.logo); } self.logo = LoadImageW(GetModuleHandleW(null_mut()), 1, 1, self.px(32), self.px(32), 0); }
         for f in self.fonts { if !f.is_null() { unsafe { DeleteObject(f); } } }
         let mk = |size: i32, weight: i32, face: &str| unsafe { CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr()) };
         self.fonts = [mk(self.px(14), 400, "Segoe UI"), mk(self.px(14), 600, "Segoe UI"), mk(self.px(13), 400, "Consolas"),
@@ -443,7 +461,7 @@ impl App {
     fn client(&self) -> Rect { let mut r = Rect::default(); unsafe { GetClientRect(self.hwnd, &mut r); } r }
     fn rail(&self) -> i32 { self.px(184) }
     fn head(&self) -> i32 { self.px(72) }
-    fn jobs(&self) -> i32 { self.run.is_some() as i32 + self.inst.is_some() as i32 }
+    fn jobs(&self) -> i32 { self.run.is_some() as i32 + self.inst.is_some() as i32 + self.up.is_some() as i32 }
     fn bar(&self) -> i32 { self.jobs() * self.px(62) }
     fn detail(&self) -> i32 { if self.page == Page::Library && self.selected().is_some() { self.px(316) } else { 0 } }
     fn area(&self) -> Rect { let c = self.client(); Rect { l: self.rail(), t: self.head(), r: c.r - self.detail(), b: c.b - self.bar() } }
@@ -492,6 +510,9 @@ impl App {
             C_BOOT_MENU => self.run.is_none() && self.fw_version.is_some(),
             C_STOP => self.run.as_ref().is_some_and(|r| r.task != Task::Firmware),
             C_STOP_INST => self.inst.is_some(),
+            C_UPDATE => self.release.is_some() && self.up.is_none(),
+            C_CHECK => self.updates && !self.checking && self.up.is_none(),
+            C_AUTO => self.updates,
             C_INSTALL => self.run.as_ref().is_none_or(|r| r.task != Task::Firmware),
             C_FINISH => self.selected().is_some_and(|g| g.broken.is_some()) && self.inst.is_none(),
             C_FIRMWARE | C_RESET | C_REGISTER => self.run.is_none() && self.inst.is_none(),
@@ -563,8 +584,8 @@ impl App {
         let r = Rect { l: 0, t: 0, r: self.rail(), b: c.b };
         fill(p.dc, r, SIDE);
         self.hits.push((r, Act::None));
-        icons::logo(p.g, self.px(19) as f32, (self.head() - self.px(28)) as f32 / 2.0, self.px(28) as f32);
-        text(p.dc, self.fonts[F_HEAD], "Orbit4", Rect { l: self.px(56), t: 0, r: r.r, b: self.head() }, TEXT, 0);
+        DrawIconEx(p.dc, self.px(16), (self.head() - self.px(32)) / 2, self.logo, self.px(32), self.px(32), 0, null_mut(), 3);
+        text(p.dc, self.fonts[F_HEAD], "Orbit4", Rect { l: self.px(58), t: 0, r: r.r, b: self.head() }, TEXT, 0);
         for (i, (page, icon, name)) in [(Page::Library, icons::LIBRARY, "Library"), (Page::Settings, icons::SETTINGS, "Settings"), (Page::Controls, icons::GAMEPAD, "Controls"), (Page::Log, icons::LOG, "Log")].into_iter().enumerate() {
             let y = self.head() + i as i32 * self.px(44);
             let b = Rect { l: self.px(10), t: y, r: r.r - self.px(10), b: y + self.px(40) };
@@ -575,9 +596,12 @@ impl App {
             text(p.dc, self.fonts[if now { F_BOLD } else { F_BODY }], name, Rect { l: b.l + self.px(42), ..b }, if now { TEXT } else { MUTED }, 0);
             self.hits.push((b, Act::Nav(page)));
         }
+        if let (Some(v), true) = (self.release.as_ref().map(|r| r.version.clone()), self.up.is_none()) {
+            self.button(p, Rect { l: self.px(10), t: c.b - self.px(112), r: r.r - self.px(10), b: c.b - self.px(72) }, icons::DOWNLOAD, &format!("Get {v}"), Act::Cmd(C_UPDATE), Look::Primary, true);
+        }
         let f = Rect { l: self.px(22), t: c.b - self.px(56), r: r.r - self.px(8), b: c.b - self.px(34) };
         text(p.dc, self.fonts[F_SMALL], &match &self.fw_version { Some(v) => format!("PS4 firmware {v}"), None => "No firmware".into() }, f, if self.fw_version.is_some() { MUTED } else { WARN }, 0);
-        text(p.dc, self.fonts[F_SMALL], &format!("Orbit4 {}", env!("CARGO_PKG_VERSION")), Rect { t: f.b, b: f.b + self.px(20), ..f }, 0x7a8396, 0);
+        text(p.dc, self.fonts[F_SMALL], &format!("Orbit4 {}", update::VERSION), Rect { t: f.b, b: f.b + self.px(20), ..f }, 0x7a8396, 0);
     }
     unsafe fn library(&mut self, p: Pen) {
         let a = self.area();
@@ -759,16 +783,21 @@ impl App {
         let mut y = c.b - self.bar();
         fill(p.dc, Rect { l: self.rail(), t: y, r: c.r, b: c.b }, BAR);
         self.hits.push((Rect { l: self.rail(), t: y, r: c.r, b: c.b }, Act::None));
-        for k in 0..2 {
-            let Some(j) = (if k == 0 { &self.inst } else { &self.run }) else { continue };
+        for cmd in [C_STOP_UPD, C_STOP_INST, C_STOP] {
+            let Some(j) = (match cmd { C_STOP_UPD => &self.up, C_STOP_INST => &self.inst, _ => &self.run }) else { continue };
             let r = Rect { l: self.rail() + self.px(24), t: y, r: c.r - self.px(24), b: y + self.px(62) };
             fill(p.dc, Rect { l: self.rail(), t: y, r: c.r, b: y + 1 }, LINE);
             y = r.b;
             let s = j.start.elapsed().as_secs();
             let clock = if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) };
-            let (mut title, mut sub, mut frac, mut stop) = (j.label.clone(), clock, None, Some(if k == 0 { C_STOP_INST } else { C_STOP }));
+            let (mut title, mut sub, mut frac, mut stop) = (j.label.clone(), clock, None, Some(cmd));
             match j.task {
                 Task::Title => title = format!("{title} is running"),
+                Task::Update => {
+                    let (n, of) = (update::DONE.load(Relaxed), self.release.as_ref().map_or(1, |r| r.size.max(1)));
+                    if self.staged.is_some() { title = format!("{title} is ready"); sub = "It installs as soon as nothing else is running, or when you close Orbit4.".into(); }
+                    else { title = format!("Downloading {title}"); sub = if n >= of { "Checking the download\u{2026}".into() } else { format!("{:.1} of {:.1} MB", n as f64 / 1e6, of as f64 / 1e6) }; frac = Some((n as f64 / of as f64).min(1.0)); }
+                }
                 Task::Firmware => { sub = format!("{} files copied", COPIED.load(Relaxed)); stop = None; }
                 Task::Install => if let Some(q) = PROG.lock().unwrap().clone() {
                     title = format!("Installing {}{}", q.name, if q.of > 1 { format!("  ({} of {})", q.at, q.of) } else { String::new() });
@@ -778,8 +807,9 @@ impl App {
                         format!("{} of {}  \u{2022}  file {} of {}{}{}", gb(q.done), gb(q.total), (q.files + 1).min(q.count), q.count, if q.speed >= 1e6 { format!("  \u{2022}  {:.0} MB/s", q.speed / 1e6) } else { String::new() }, if q.left >= 0.0 { format!("  \u{2022}  {} left", left(q.left)) } else { String::new() }) };
                 },
             }
+            let word = if j.task == Task::Update { "Cancel" } else { "Stop" };
             let br = Rect { l: r.r - self.px(84), t: r.t + self.px(14), r: r.r, b: r.b - self.px(14) };
-            if let Some(cmd) = stop { self.button(p, br, "", "Stop", Act::Cmd(cmd), Look::Plain, true); }
+            if let Some(cmd) = stop { self.button(p, br, "", word, Act::Cmd(cmd), Look::Plain, true); }
             let mut right = br.l - self.px(20);
             if let Some(f) = frac {
                 text(p.dc, self.fonts[F_HEAD], &format!("{:.0}%", (f * 100.0).floor()), Rect { l: right - self.px(60), r: right, ..r }, TEXT, 2);
@@ -819,6 +849,11 @@ impl App {
         let fw = match &self.fw_version { Some(v) => format!("Version {v}. Choosing another dump keeps this one beside it."), None => "None yet. Choose a decrypted dump of your own console.".into() };
         let ren = self.renderer().to_string();
         let quick = self.setting("quick") == Some("1");
+        let auto = self.setting("updates") != Some("0");
+        let state = if !self.updates { format!("Version {}. This copy was built from source, so it does not update itself.", update::VERSION) }
+            else if let Some(r) = &self.release { format!("You have {}. Version {} is available ({:.1} MB). Your firmware, games and saves are kept.", update::VERSION, r.version, r.size as f64 / 1e6) }
+            else { format!("You have {}.", update::VERSION) };
+        let act = if self.release.is_some() { vec![("What\u{2019}s new", C_NEWS, false), ("Update", C_UPDATE, false)] } else { vec![(if self.checking { "Checking\u{2026}" } else { "Check now" }, C_CHECK, false)] };
         type Row = (&'static str, String, Vec<(&'static str, usize, bool)>);
         let parts: [(&str, Vec<Row>); 4] = [
             ("Emulation", vec![
@@ -836,6 +871,8 @@ impl App {
                 ("Factory reset", "Back to a new console. Games stay, and the old state is kept in a folder.".into(), vec![("Reset\u{2026}", C_RESET, false)]),
             ]),
             ("Orbit4", vec![
+                ("Version", state, act),
+                ("Look for updates", "Ask GitHub for a newer version each time Orbit4 opens. Nothing installs until you choose Update.".into(), vec![("", C_AUTO, auto && self.updates)]),
                 ("Program folder", self.root.display().to_string(), vec![("Open", C_FOLDER, false)]),
                 ("Screenshots and logs", "The emulator writes them to its runtime folder.".into(), vec![("Open", C_SHOTS, false)]),
             ]),
@@ -851,7 +888,7 @@ impl App {
                 let mut x = q.r - self.px(20);
                 let several = controls.iter().any(|c| (C_GPU..=C_COMPARE).contains(&c.1));
                 for (label, cmd, on) in controls.into_iter().rev() {
-                    if cmd == C_QUICK {
+                    if cmd == C_QUICK || cmd == C_AUTO {
                         let s = Rect { l: x - self.px(44), t: y + self.px(26), r: x, b: y + self.px(50) };
                         round(p, s, self.px(12), if on { 0x2c6be0 } else if self.hot == Act::Cmd(cmd) { 0x465069 } else { 0x39425a });
                         let k = if on { s.r - self.px(21) } else { s.l + self.px(3) };
@@ -968,6 +1005,8 @@ impl App {
         let mut cmd = Command::new(&self.core);
         cmd.args(&args).env("ORBIT4_FIRMWARE", &self.firmware).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
         if task == Task::Install { cmd.env("ORBIT4_PROGRESS", "1"); }
+        cmd.env_remove("ORBIT4_UPDATE");
+        if let (Task::Title, Some(r), None) = (task, &self.release, &self.up) { cmd.env("ORBIT4_UPDATE", &r.version); }
         match cmd.spawn() {
             Ok(mut child) => unsafe {
                 let job = CreateJobObjectW(null_mut(), null_mut());
@@ -1016,6 +1055,68 @@ impl App {
     }
     fn stop(&mut self) { if let Some(r) = &self.run { self.stopped = true; unsafe { TerminateJobObject(r.job, 1); } } }
     fn stop_install(&mut self) { if let Some(r) = &self.inst { self.inst_stopped = true; self.queue.clear(); unsafe { TerminateJobObject(r.job, 1); } } }
+    fn check(&mut self, asked: bool) {
+        if !self.updates || self.checking { return; }
+        self.checking = true;
+        std::thread::spawn(move || { let r = update::check(); *CHECKED.lock().unwrap() = Some((r, asked)); });
+    }
+    fn update(&mut self) {
+        let (Some(r), None) = (self.release.clone(), &self.up) else { return };
+        self.up_lock = update::lock(&self.root);
+        if self.up_lock.is_none() { self.tell("The update cannot start: another Orbit4 window is updating, or Windows does not allow writing to this folder.", true, None); return; }
+        update::STOP.store(false, Relaxed);
+        update::DONE.store(0, Relaxed);
+        *FETCHED.lock().unwrap() = None;
+        self.notice = None;
+        self.up = Some(Running { job: null_mut(), label: format!("Orbit4 {}", r.version), id: None, task: Task::Update, start: Instant::now(), readers: Default::default() });
+        let root = self.root.clone();
+        say(&format!("> downloading {}", r.url));
+        std::thread::spawn(move || { let f = update::fetch(&root, &r); *FETCHED.lock().unwrap() = Some(f); });
+    }
+    fn update_over(&mut self) {
+        (self.up, self.staged, self.up_lock) = (None, None, None);
+        let root = self.root.clone();
+        std::thread::spawn(move || update::clean(&root));
+    }
+    fn update_poll(&mut self) {
+        let checked = CHECKED.lock().unwrap().take();
+        if let Some((r, asked)) = checked {
+            self.checking = false;
+            match r {
+                Ok(Some(r)) => {
+                    let t = format!("Orbit4 {} is available.", r.version);
+                    self.release = Some(r);
+                    if self.notice.as_ref().is_none_or(|n| !n.bad) { self.tell(t, false, Some(("Update", Act::Cmd(C_UPDATE)))); }
+                }
+                Ok(None) => { self.release = None; if asked { self.tell(format!("Orbit4 {} is the latest version.", update::VERSION), false, None); } }
+                Err(e) => if asked { self.tell(e, true, None); } else { say(&format!("> no update check: {e}")); },
+            }
+            self.redraw();
+        }
+        let fetched = FETCHED.lock().unwrap().take();
+        match fetched {
+            Some(_) if update::STOP.load(Relaxed) => { self.update_over(); self.tell("The update was cancelled.", false, None); }
+            Some(Ok(p)) => { self.staged = Some(p); self.redraw(); }
+            Some(Err(e)) => { self.update_over(); self.tell(e, true, Some(("Try again", Act::Cmd(C_UPDATE)))); }
+            None => {}
+        }
+        if self.run.is_none() && self.inst.is_none() {
+            if WANTED.swap(false, Relaxed) { self.update(); }
+            if self.staged.is_some() { self.update_apply(true); }
+        }
+        if self.up.is_some() && self.staged.is_none() { self.redraw(); }
+    }
+    fn update_apply(&mut self, again: bool) {
+        let Some(from) = self.staged.take() else { return };
+        if let Err(e) = update::apply(&self.root, &from) { self.update_over(); self.tell(e, true, None); return; }
+        self.up_lock = None;
+        if !again { return; }
+        self.save_window();
+        match Command::new(self.root.join("Orbit4.exe")).args(["--updated", update::VERSION]).current_dir(&self.root).spawn() {
+            Ok(_) => unsafe { PostQuitMessage(0) },
+            Err(e) => { self.up = None; self.release = None; self.tell(format!("The update is installed, but Orbit4 could not restart ({e}). Close it and open it again."), true, None); }
+        }
+    }
     fn poll(&mut self) {
         if self.inst.as_ref().is_some_and(|r| r.ended() && r.readers.load(Relaxed) == 0) {
             let r = self.inst.take().unwrap();
@@ -1213,6 +1314,11 @@ impl App {
             C_UNINSTALL => self.uninstall(),
             C_RESET => self.factory_reset(),
             C_GPU | C_SOFT | C_COMPARE => self.set("renderer", ["gpu", "software", "compare"][cmd - C_GPU]),
+            C_UPDATE => self.update(),
+            C_CHECK => self.check(true),
+            C_AUTO => { let v = if self.setting("updates") == Some("0") { "1" } else { "0" }; self.set("updates", v); }
+            C_NEWS => { let v = self.release.as_ref().map_or(update::VERSION, |r| &r.version).to_string(); open(Path::new(&update::page(&v))); }
+            C_STOP_UPD => if self.staged.is_some() { self.update_over(); self.tell("The update was cancelled.", false, None); } else { update::STOP.store(true, Relaxed); },
             C_QUICK => { let v = if self.setting("quick") == Some("1") { "0" } else { "1" }; self.set("quick", v); }
             C_GRID | C_LIST => { self.grid = cmd == C_GRID; self.scroll = 0; self.set("view", if cmd == C_GRID { "grid" } else { "list" }); }
             C_SORT => {
@@ -1423,6 +1529,7 @@ unsafe extern "system" fn wndproc(h: H, m: u32, wp: usize, lp: isize) -> isize {
         0x0113 => {
             if wp == 1 {
                 a.tail();
+                a.update_poll();
                 if a.run.as_ref().is_some_and(|r| r.task == Task::Firmware) { if !BUSY.load(Relaxed) { a.firmware_done(); } } else { a.poll(); }
                 if a.notice.as_ref().is_some_and(|n| !n.bad && n.since.elapsed().as_secs() >= 8) { a.notice = None; a.redraw(); }
                 let secs = |r: &Option<Running>| r.as_ref().map_or(0, |r| r.start.elapsed().as_secs() + 1);
@@ -1535,6 +1642,7 @@ unsafe extern "system" fn wndproc(h: H, m: u32, wp: usize, lp: isize) -> isize {
             a.save_window();
             a.stop();
             a.stop_install();
+            a.update_apply(false);
             DefWindowProcW(h, m, wp, lp)
         }
         _ => DefWindowProcW(h, m, wp, lp),
@@ -1569,7 +1677,7 @@ fn main() {
         let inst = GetModuleHandleW(null_mut());
         let class = w("Orbit4Window");
         RegisterClassW(&WndClass { style: 0x8 | 0x3, proc_: wndproc, extra: [0, 0], inst, icon: LoadIconW(inst, 1), cursor: LoadCursorW(null_mut(), 32512), brush: null_mut(), menu: null_mut(), name: class.as_ptr() });
-        let hwnd = CreateWindowExW(0, class.as_ptr(), w(&format!("Orbit4 {}", env!("CARGO_PKG_VERSION"))).as_ptr(), 0x00CF_0000,
+        let hwnd = CreateWindowExW(0, class.as_ptr(), w(&format!("Orbit4 {}", update::VERSION)).as_ptr(), 0x00CF_0000,
                                    0x8000_0000u32 as i32, 0x8000_0000u32 as i32, 1400, 820, null_mut(), null_mut(), inst, null_mut());
         if hwnd.is_null() { message(null_mut(), &format!("The window cannot be made (error {}).", GetLastError()), 0x10); return; }
         let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -1585,11 +1693,21 @@ fn main() {
             log_tab: 0, log_scroll: 0, logfile: vec![], log_pos: 0, log_len: 0,
             played: read_kv(&root.join("config/played.txt")), compat: read_kv(&root.join("config/compat.txt")), cfg,
             run: None, stopped: false, notice: None, inst: None, inst_stopped: false, queue: vec![], auto: vec![], done: read_kv(&root.join("config/installed-packages.txt")), seen: vec![], ticks: 0,
-            fonts: [null_mut(); 6], gdip, last_status: String::new(), pics: vec![],
+            release: None, up: None, staged: None, up_lock: None, updates: false, checking: false,
+            logo: null_mut(), fonts: [null_mut(); 6], gdip, last_status: String::new(), pics: vec![],
         });
         let a = app();
         a.fonts();
-        say(&format!("Orbit4 {} - {}", env!("CARGO_PKG_VERSION"), root.display()));
+        say(&format!("Orbit4 {} - {}", update::VERSION, root.display()));
+        a.updates = update::supported(&root);
+        if a.updates {
+            if update::recover(&root) { a.tell("The last update did not finish, so the version before it was put back.", true, None); }
+            let r = root.clone();
+            std::thread::spawn(move || update::clean(&r));
+            if a.setting("updates") != Some("0") { a.check(false); }
+        }
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|x| x == "--updated") { a.tell(format!("Orbit4 is now version {}.", update::VERSION), false, Some(("What\u{2019}s new", Act::Cmd(C_NEWS)))); }
         if !a.core.exists() { let t = format!("The emulator is missing: {}", a.core.display()); a.tell(t, true, None); }
         a.refresh();
         if std::env::args().skip(1).any(|x| x.to_lowercase().ends_with(".pup")) { pup_message(hwnd); }
