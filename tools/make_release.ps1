@@ -19,6 +19,7 @@ Copy-Item factory\README.txt "$dest\factory\"
 Copy-Item games\README.txt "$dest\games\"
 Copy-Item docs\home-menu.png "$dest\docs\"
 Copy-Item README.md "$dest\README.md"
+Copy-Item LICENSE "$dest\LICENSE.txt"
 & "$env:SystemRoot\System32\tar.exe" -a -c -f "$dest.zip" -C (Split-Path -Parent $dest) $name
 if ($LASTEXITCODE -ne 0) { throw "the zip failed" }
 Write-Host "$dest.zip"

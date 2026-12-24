@@ -170,3 +170,7 @@ The last command creates a release zip in `release`. When running from the sourc
 ## How it works
 
 PS4 programs are x86-64, so their code runs directly on the PC's processor. The console's own system libraries are loaded from your dump, and Orbit4 stands in for the kernel, the system services and the hardware beneath them. Shader programs are translated to HLSL and run through Direct3D 11.
+
+## License
+
+Orbit4 is released under the [MIT License](https://github.com/angelofthestorm/orbit4/blob/main/LICENSE). It covers the code in this repository only, not PS4 firmware, games, or the Sony and game artwork shown in the screenshot.
