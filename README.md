@@ -177,4 +177,10 @@ PS4 programs are x86-64, so their code runs directly on the PC's processor. The 
 
 ## License
 
-Orbit4 is released under the [MIT License](https://github.com/angelofthestorm/orbit4/blob/main/LICENSE). It covers the code in this repository only, not PS4 firmware, games, or the Sony and game artwork shown in the screenshot.
+Copyright (C) 2026 angelofthestorm
+
+Orbit4 is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](https://github.com/angelofthestorm/orbit4/blob/main/LICENSE) as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later version. It is distributed without any warranty.
+
+Version 0.2.0 was released under the MIT License. The GPL applies to the code from this change onward.
+
+The license covers the code in this repository only, not PS4 firmware, games, or the Sony and game artwork shown in the screenshot.

@@ -2,7 +2,7 @@
 name = "orbit4"
 version = "0.2.0"
 edition = "2021"
-license = "MIT"
+license = "GPL-2.0-or-later"
 description = "Experimental PS4 system-software emulator"
 
 [dependencies]
