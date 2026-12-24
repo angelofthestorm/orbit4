@@ -69,9 +69,16 @@ fn factory_reset() -> Result<(), String> {
     }
     Ok(())
 }
-fn prepare_storage() -> Result<(), String> {
+fn firmware() -> PathBuf { std::env::var_os("ORBIT4_FIRMWARE").map_or("firmware".into(), PathBuf::from) }
+fn prepare_storage(dump: &PathBuf) -> Result<(), String> {
     if !PathBuf::from("runtime/fs/system/priv/mms/app.db").exists() {
-        copy(&PathBuf::from("factory/fs"), &PathBuf::from("runtime/fs")).map_err(|e| format!("factory/fs cannot be copied ({e}); make it with tools/make_appdb.py"))?;
+        if PathBuf::from("factory/fs/system/priv/mms/app.db").exists() {
+            copy(&PathBuf::from("factory/fs"), &PathBuf::from("runtime/fs")).map_err(|e| format!("factory/fs cannot be copied ({e})"))?;
+        } else {
+            println!("first start: preparing the console's storage from the firmware");
+            let (apps, tiles) = appdb::create_storage(&PathBuf::from("runtime/fs"), dump).map_err(|e| format!("the console's storage cannot be prepared: {e}"))?;
+            println!("storage ready: {apps} system apps, {tiles} tiles");
+        }
     }
     for d in ["user/home", "user/app", "user/appmeta", "system/priv/home", "system_data/priv", "mnt/savedlist"] { let _ = std::fs::create_dir_all(PathBuf::from("runtime/fs").join(d)); }
     Ok(())
@@ -83,14 +90,14 @@ fn run() -> Result<(), String> {
     if shell::helper().is_some() { shell::start_helper_side(); }
     if a.iter().any(|x| x == "--factory-reset") { factory_reset()?; }
     if let Some(i) = a.iter().position(|x| x == "--install") {
-        prepare_storage()?;
+        prepare_storage(&firmware())?;
         let busy = appdb::hold("runtime/installing.lock");
         let r = pkg::install_cli(&a[i + 1..]);
         drop(busy);
         if appdb::hold("runtime/console.lock").is_none() { println!("  the running home menu adds it now"); return r; }
         return appdb::register(&PathBuf::from("runtime/fs"), |m| println!("  {m}")).and(r);
     }
-    if a.iter().any(|x| x == "--register") { prepare_storage()?; return appdb::register(&PathBuf::from("runtime/fs"), |m| println!("{m}")); }
+    if a.iter().any(|x| x == "--register") { prepare_storage(&firmware())?; return appdb::register(&PathBuf::from("runtime/fs"), |m| println!("{m}")); }
     let dump = PathBuf::from(a.first().ok_or("usage: orbit4 <ps4fs folder> [/guest/program] [--trace] [--seconds N] [--quick] [--record] [--no-window] [--press 95:right,96:cross,98:shot]")?);
     let game = a.iter().position(|x| x == "--game").and_then(|i| a.get(i + 1)).cloned();
     if game.is_some() { user::DIRECT.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -117,7 +124,7 @@ fn run() -> Result<(), String> {
         let (from, to) = (a.get(i + 1).ok_or("--at9 needs two files")?, a.get(i + 2).ok_or("--at9 needs two files")?);
         return std::fs::write(to, atrac9::file(from).ok_or("cannot decode")?).map_err(|e| e.to_string());
     }
-    prepare_storage()?;
+    prepare_storage(&dump)?;
     for f in ["priv/mms/dbr.db-err", "priv/mms/app.db-corrupt", "priv/mms/notification.db-corrupt", "priv/mms/addcont.db-corrupt", "priv/nui_data/voice/voice_gnd_gametitle.db-corrupt", "common/mms/av_content.db-corrupt"] {
         let _ = std::fs::remove_file(PathBuf::from("runtime/fs/system").join(f));
     }

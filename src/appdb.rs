@@ -141,6 +141,107 @@ pub fn complete_system(root: &Path, dump: &Path) -> Result<usize, String> {
     Ok(added)
 }
 
+fn system_apps(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() { system_apps(&p, out); } else if e.file_name().eq_ignore_ascii_case("param.sfo") { out.push(p); }
+    }
+}
+fn title_in(path: &str) -> Option<&str> {
+    path.match_indices("/app/").map(|(i, _)| &path[i + 5..]).find(|r| {
+        let b = r.as_bytes();
+        b.len() > 9 && b[..4].iter().all(u8::is_ascii_uppercase) && b[4..9].iter().all(u8::is_ascii_digit) && b[9] == b'/'
+    }).map(|r| &r[..9])
+}
+pub fn create_storage(root: &Path, dump: &Path) -> Result<(usize, usize), String> {
+    const GONE: [&str; 8] = ["CUSA00572", "CUSA00960", "CUSA01780", "CUSA00219", "CUSA00568", "CUSA01000", "CUSA02012", "CUSA01697"];
+    const TILES: [&str; 7] = ["NPXS20108", "NPXS20979", "NPXS20110", "NPXS20105", "NPXS20102", "NPXS20104", "NPXS20111"];
+    let shell = dump.join("system/vsh/SceShellCore.elf");
+    let core = std::fs::read(&shell).map_err(|e| format!("the firmware is incomplete: {} cannot be read ({e})", shell.display()))?;
+    let text = |start: &str| -> Result<String, String> {
+        let i = core.windows(start.len()).position(|w| w == start.as_bytes()).ok_or_else(|| format!("{} is still encrypted or from an unsupported firmware version; dump it again with decryption", shell.display()))?;
+        Ok(String::from_utf8_lossy(core[i..].split(|&c| c == 0).next().unwrap_or_default()).into_owned())
+    };
+    let users: Vec<i64> = (0x1000_0000..0x1000_0010).chain(0x2000_0000..0x2000_0004).collect();
+    let place = |to: &Path, fill: &dyn Fn(&Path) -> Result<(), String>| -> Result<(), String> {
+        let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let new = to.with_file_name(format!("{name}.new"));
+        std::fs::create_dir_all(to.parent().unwrap_or(root)).map_err(|e| format!("{}: {e}", to.display()))?;
+        for f in [new.clone(), to.with_file_name(format!("{name}.new-journal"))] { let _ = std::fs::remove_file(f); }
+        fill(&new)?;
+        std::fs::rename(&new, to).map_err(|e| format!("{}: {e}", to.display()))
+    };
+    let bring = |from: &str, to: &Path| std::fs::copy(dump.join(from), to).map(|_| ()).map_err(|e| format!("the firmware is incomplete: {} cannot be copied ({e})", dump.join(from).display()));
+
+    place(&root.join("system/priv/nui_data/voice/voice_gnd_gametitle.db"), &|new| bring("system_ex/app/NPXS20001/recognition/voice/database/master_voice_gnd_gametitle.db", new))?;
+    let media = root.join("system/common/mms/av_content.db");
+    if !media.exists() {
+        place(&media, &|new| {
+            bring("system/common/mms_ro/template_content.db", new)?;
+            let av = Db::open(new)?;
+            av.run("BEGIN", &[])?;
+            for (i, u) in users.iter().enumerate() { av.run("INSERT OR IGNORE INTO tbl_Account(account_id, position_of_account) VALUES(?,?)", &[(*u).into(), (i as i64 + 1).into()])?; }
+            av.run("COMMIT", &[]).map(|_| ())
+        })?;
+    }
+    let _ = std::fs::create_dir_all(root.join("system/priv/cache/profile"));
+
+    let mut found = vec![];
+    for e in std::fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?.flatten() {
+        if e.file_name().to_string_lossy().starts_with("system") { system_apps(&e.path(), &mut found); }
+    }
+    found.sort();
+    let apps: Vec<(String, String, Sfo)> = found.iter().filter_map(|p| {
+        let dir = format!("/{}", p.parent()?.strip_prefix(dump).ok()?.to_string_lossy().replace('\\', "/"));
+        let tid = title_in(&format!("{dir}/"))?.to_string();
+        Some((tid, dir, Sfo::parse(&std::fs::read(p).ok()?)?))
+    }).filter(|a| !GONE.contains(&a.0.as_str())).collect();
+    if apps.is_empty() { return Err(format!("the firmware is incomplete: no system apps in {}", dump.display())); }
+
+    let count = std::cell::Cell::new(0);
+    place(&root.join("system/priv/mms/app.db"), &|new| {
+        let db = Db::open(new)?;
+        db.run("PRAGMA page_size=4096", &[])?;
+        db.run("BEGIN", &[])?;
+        db.run(&text("CREATE TABLE IF NOT EXISTS tbl_version(")?, &[])?;
+        db.run(&text("CREATE TABLE IF NOT EXISTS tbl_appinfo(")?, &[])?;
+        for (k, v) in [("appver", 75), ("appinfokeyver", 5), ("appinfover", 1), ("appbrowsever", 32), ("locale", 1), ("region", 0), ("externalhdd_contentver", 1), ("build_target", 0), ("build_location", 0)] {
+            db.run("INSERT INTO tbl_version VALUES(?,?)", &[k.into(), v.into()])?;
+        }
+        for (kind, columns) in [("appbrowse", text("(titleId TEXT NOT NULL,contentId TEXT,")?), ("addon", text("(entitlementId TEXT NOT NULL")?), ("info", text("(key TEXT NOT NULL,value TEXT")?)] {
+            for u in &users { db.run(&format!("CREATE TABLE tbl_{kind}_{u:010} {columns}"), &[])?; }
+        }
+        for (tid, dir, sfo) in &apps {
+            let put = |k: &str, v: V| db.run("REPLACE INTO tbl_appinfo VALUES(?,?,?)", &[tid.as_str().into(), k.into(), v]).map(|_| ());
+            for (k, v) in &sfo.0 { put(k, v.into())?; }
+            for (k, v) in [("TITLE", tid.as_str()), ("CATEGORY", ""), ("CONTENT_ID", "")] { if !sfo.0.iter().any(|x| x.0 == k) { put(k, v.into())?; } }
+            put("_metadata_path", dir.as_str().into())?;
+            for k in ["_path_info", "_path_info_2", "_present_box_status"] { put(k, 0.into())?; }
+        }
+        let mut seen: Vec<String> = vec![];
+        for tid in TILES {
+            let Some((_, dir, sfo)) = apps.iter().find(|a| a.0 == tid && a.1.ends_with(&format!("/app/{tid}/sce_sys"))) else { continue };
+            let (title, category) = (sfo.text("TITLE").unwrap_or_default(), sfo.text("CATEGORY").unwrap_or_default());
+            if title.is_empty() || seen.contains(&title) || !category.starts_with("gd") { continue; }
+            seen.push(title.clone());
+            let when = stamp(60 * seen.len() as u64);
+            for u in &users {
+                let mut row: Vec<(&str, V)> = vec![("titleId", tid.into()), ("contentId", sfo.text("CONTENT_ID").unwrap_or_default().into()), ("titleName", title.as_str().into()), ("metaDataPath", dir.as_str().into()),
+                    ("category", category.as_str().into()), ("uiCategory", "app".into()), ("parentalLevel", 1.into()), ("visible", 1.into()), ("sortPriority", 100.into()), ("dispLocation", 5.into()), ("lastAccessIndex", (200 - seen.len() as i64).into())];
+                for k in ["lastAccessTime", "installDate", "mTime", "creationDate"] { row.push((k, when.as_str().into())); }
+                for k in ["contentStatus", "onDisc", "pathInfo", "canRemove", "contentType", "pathInfo2", "presentBoxStatus", "entitlement", "contentSize", "platform", "disableLiveDetail", "linkType", "folderType", "positionInFolder",
+                          "hddLocation", "externalHddAppStatus", "freePsPlusContent", "entitlementActiveFlag", "sizeOtherHdd", "entitlementHidden", "preorderPlaceholderFlag", "entitlementStatusServiceType"] { row.push((k, 0.into())); }
+                let columns: Vec<&str> = row.iter().map(|r| r.0).collect();
+                let sql = format!("INSERT INTO tbl_appbrowse_{u:010}({}) VALUES({})", columns.join(","), vec!["?"; columns.len()].join(","));
+                db.run(&sql, &row.into_iter().map(|r| r.1).collect::<Vec<V>>())?;
+            }
+        }
+        count.set(seen.len());
+        db.run("COMMIT", &[]).map(|_| ())
+    })?;
+    Ok((apps.len(), count.get()))
+}
+
 pub fn register(root: &Path, mut say: impl FnMut(&str)) -> Result<(), String> {
     let mms = root.join("system/priv/mms");
     let db_path = mms.join("app.db");

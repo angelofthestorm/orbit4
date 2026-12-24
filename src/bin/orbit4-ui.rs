@@ -954,7 +954,7 @@ impl App {
     fn spawn(&mut self, args: Vec<String>, label: String, id: Option<String>, task: Task) -> Option<Running> {
         say(&format!("> {} {}", self.core.file_name().unwrap().to_string_lossy(), args.join(" ")));
         let mut cmd = Command::new(&self.core);
-        cmd.args(&args).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
+        cmd.args(&args).env("ORBIT4_FIRMWARE", &self.firmware).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
         if task == Task::Install { cmd.env("ORBIT4_PROGRESS", "1"); }
         match cmd.spawn() {
             Ok(mut child) => unsafe {
@@ -1140,8 +1140,8 @@ impl App {
     }
     fn install_firmware(&mut self) {
         let Some(dir) = pick_folder(self.hwnd, "Choose a decrypted dump of your console: the folder that holds system, system_ex and preinst.") else { return };
-        let ok = ["system_ex/app/NPXS20001/eboot.bin", "system/common/lib"].iter().all(|p| dir.join(p).exists());
-        if !ok { message(self.hwnd, &format!("{}\ndoes not look like a console dump: it needs system/common/lib and system_ex/app/NPXS20001/eboot.bin.", dir.display()), 0x30); return; }
+        let ok = ["system_ex/app/NPXS20001/eboot.bin", "system/common/lib", "system/vsh/SceShellCore.elf"].iter().all(|p| dir.join(p).exists());
+        if !ok { message(self.hwnd, &format!("{}\ndoes not look like a console dump: it needs system/common/lib, system/vsh/SceShellCore.elf and system_ex/app/NPXS20001/eboot.bin.", dir.display()), 0x30); return; }
         if let Ok(b) = std::fs::read(dir.join("system_ex/app/NPXS20001/eboot.bin")) {
             if b.starts_with(&[0x4f, 0x15, 0x3d, 0x1d]) && !b.windows(4).any(|x| x == b"\x7fELF") {
                 message(self.hwnd, "The home menu's program in that folder is still encrypted. Dump it from the console with decryption (GoldHEN's FTP does this).", 0x30); return;

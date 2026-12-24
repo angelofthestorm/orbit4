@@ -11,10 +11,9 @@ if ($LASTEXITCODE -ne 0) { throw "the build failed" }
 $name = "Orbit4-$version-windows-x64"
 $dest = Join-Path (New-Item -ItemType Directory -Force $Out).FullName $name
 if (Test-Path $dest) { throw "$dest already exists" }
-foreach ($d in "bin", "tools", "factory", "games", "docs") { New-Item -ItemType Directory -Force "$dest\$d" | Out-Null }
+foreach ($d in "bin", "factory", "games", "docs") { New-Item -ItemType Directory -Force "$dest\$d" | Out-Null }
 Copy-Item target\release\orbit4-ui.exe "$dest\Orbit4.exe"
 Copy-Item target\release\orbit4.exe "$dest\bin\orbit4.exe"
-Copy-Item tools\make_appdb.py "$dest\tools\"
 Copy-Item factory\README.txt "$dest\factory\"
 Copy-Item games\README.txt "$dest\games\"
 Copy-Item docs\home-menu.png "$dest\docs\"

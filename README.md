@@ -37,7 +37,6 @@ Only these three have been tested. Expect other games to have problems. Speeds w
 ### What you need
 
 - 64-bit Windows, a processor with AVX2 and a graphics card with Direct3D 11
-- [Python 3](https://www.python.org/downloads/), used once in step 3. Tick **Add python.exe to PATH** in its installer
 - About 1.2 GB of free space for the firmware, plus room for your games
 - A decrypted firmware dump from your own PS4
 
@@ -67,7 +66,7 @@ system_ex\app\NPXS20001\eboot.bin
 
 ### 2. Download Orbit4 and put the firmware in place
 
-Get `Orbit4-0.2.1-windows-x64.exe` from the [Releases page](https://github.com/angelofthestorm/orbit4/releases) and open it. Choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are and has buttons to open the folder or start Orbit4.
+Get `Orbit4-0.2.2-windows-x64.exe` from the [Releases page](https://github.com/angelofthestorm/orbit4/releases) and open it. Choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are and has buttons to open the folder or start Orbit4.
 
 Orbit4 is portable. Everything it uses stays in its own `Orbit4` folder, so you can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data. To update, open a newer installer and choose the same place. Your firmware, games, users and saved data are kept. The zip on the same page holds the same files, if you prefer to unpack them yourself.
 
@@ -85,26 +84,17 @@ Orbit4\
         system\
         system_ex\
     games\
-    tools\
 ```
 
 You can also open `Orbit4.exe` and use **Settings > Firmware > Choose dump...**, which checks the dump and copies it for you.
 
-### 3. Create the console's storage
-
-The menu needs the databases a new console has. This step makes them from your firmware. Open a terminal in the Orbit4 folder (right-click an empty area in the folder and choose **Open in Terminal**) and run:
-
-```powershell
-python tools\make_appdb.py firmware factory\fs\system\priv\mms\app.db factory
-```
-
-It should print a line that includes `36 system apps` and `7 tiles`. The numbers can differ on other firmware versions. You only need to do this once.
-
-### 4. Start the menu
+### 3. Start the menu
 
 Open `Orbit4.exe` and choose **Start PS4**, or press Ctrl+B. The first screen takes around 25 seconds to appear.
 
-### 5. Go through first-time setup
+The first start also creates the console's storage from your firmware: the databases a new console has. You do not need to do anything for this.
+
+### 4. Go through first-time setup
 
 The first start is the same as on a new console:
 
@@ -140,10 +130,9 @@ The full list is on Orbit4's **Controls** page.
 
 | Problem | What to do |
 |---|---|
-| `factory/fs cannot be copied` | Step 3 has not been done, or was run in another folder |
-| `python` is not recognized | Install Python with **Add python.exe to PATH** ticked, then open a new terminal |
-| `No such file or directory` in step 3 | The dump is incomplete, or `firmware` has an extra folder inside it. `firmware\system` must exist directly |
-| `subsection not found` in step 3 | `SceShellCore.elf` is encrypted or from a different firmware version |
+| `factory/fs cannot be copied` | This is a fault in 0.2.1 and older. Install the latest version over it |
+| `the firmware is incomplete` | A file is missing from the dump, or `firmware` has an extra folder inside it. `firmware\system` must exist directly |
+| `is still encrypted or from an unsupported firmware version` | Dump the firmware again with decryption turned on. Only 12.02 has been tested |
 | "The home menu's program in that folder is still encrypted" | Dump the firmware again with decryption turned on |
 | Nothing responds to the keyboard | Click the emulator's window, then press **P** |
 | Pictures look wrong | Try **Settings > Renderer > Software**. It is much slower |
