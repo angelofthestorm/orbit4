@@ -1,0 +1,15 @@
+[package]
+name = "orbit4"
+version = "0.2.0"
+edition = "2021"
+description = "Experimental PS4 system-software emulator"
+
+[dependencies]
+
+[profile.dev]
+opt-level = 3
+debug-assertions = false
+panic = "abort"
+[profile.release]
+panic = "abort"
+debug = 1

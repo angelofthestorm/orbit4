@@ -1,0 +1,15 @@
+/target/
+/release/
+/firmware*/
+/runtime/
+/config/
+/factory/*
+!/factory/README.txt
+/games/*
+!/games/README.txt
+*.pkg
+*.sprx
+*.self
+*.elf
+*.db
+*.log
