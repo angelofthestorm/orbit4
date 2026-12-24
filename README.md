@@ -18,13 +18,11 @@ Orbit4 is not affiliated with or endorsed by Sony Interactive Entertainment. It 
 - Xbox and PlayStation controllers, or the keyboard
 - Drawing through Direct3D 11
 
-| Game | Status |
-|---|---|
-| Gimmick! 2 | In game, about 60 fps |
-| Minecraft | In game, 40 to 60 fps. Saved worlds are missing from the list after a restart |
-| Dead Cells | Reaches its title menu at about 60 fps. Not tested further |
+### Game compatibility
 
-Only these three have been tested. Expect other games to have problems. Speeds were measured on one PC.
+Three games have been tested so far, and all three reach gameplay: Dead Cells, Gimmick! 2 and Minecraft. The **[compatibility list](https://github.com/angelofthestorm/orbit4/blob/main/COMPATIBILITY.md)** has the title ID, status, speed and known faults of each. Expect other games to have problems.
+
+Tried another game? [Report how it runs](https://github.com/angelofthestorm/orbit4/issues/new?template=compatibility.yml) and it can join the list.
 
 ## What does not work
 

@@ -1,0 +1,60 @@
+name: Game compatibility
+description: Report how a game runs in Orbit4
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: Please only report games you own. Do not post links to games or firmware.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      placeholder: Dead Cells
+    validations:
+      required: true
+  - type: input
+    id: title-id
+    attributes:
+      label: Title ID
+      description: Shown as Serial when you choose the game in Orbit4.
+      placeholder: CUSA11253
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - Playable (can be finished with no serious faults)
+        - In game (reaches gameplay, but has faults or has not been finished)
+        - Intro (shows a picture, but stops before gameplay)
+        - Loadable (starts, but shows only a black screen)
+        - Nothing (does not start)
+    validations:
+      required: true
+  - type: input
+    id: speed
+    attributes:
+      label: Speed
+      placeholder: About 60 fps
+  - type: input
+    id: versions
+    attributes:
+      label: Game version and Orbit4 version
+      placeholder: Game 01.00, Orbit4 0.2.3
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Your PC
+      description: Processor, graphics card and Windows version.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened
+      description: How far you got, and anything that looked or sounded wrong. The last lines of the Log page help.
+    validations:
+      required: true
