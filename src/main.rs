@@ -3,6 +3,7 @@ mod appdb;
 mod crypto;
 mod inflate;
 mod pkg;
+mod pup;
 mod pkg_keys;
 mod pkg_names;
 mod atrac9;
@@ -96,6 +97,24 @@ fn run() -> Result<(), String> {
     if shell::helper().is_some() { shell::start_helper_side(); }
     if keyhost::serving().is_some() { keyhost::serve(); }
     if a.iter().any(|x| x == "--factory-reset") { factory_reset()?; }
+    if let Some(i) = a.iter().position(|x| x == "--install-firmware") {
+        let files: Vec<PathBuf> = a[i + 1..].iter().map(PathBuf::from).collect();
+        if files.is_empty() { return Err("usage: orbit4 --install-firmware <PS4UPDATE1.PUP.dec> <PS4UPDATE2.PUP.dec>".into()); }
+        let _ = std::fs::create_dir_all("runtime");
+        let _alone = appdb::hold("runtime/console.lock").ok_or("the home menu is running; close it first")?;
+        let r = pup::install(&files, &PathBuf::from("."), &firmware(), &|_| {})?;
+        println!("firmware installed: {} files, {} programs", r.files, r.programs);
+        return Ok(());
+    }
+    if let Some(i) = a.iter().position(|x| x == "--unpack-firmware") {
+        let (out, files) = a[i + 1..].split_first().filter(|x| !x.1.is_empty()).ok_or("usage: orbit4 --unpack-firmware <new folder> <PS4UPDATE1.PUP.dec> <PS4UPDATE2.PUP.dec>")?;
+        let out = PathBuf::from(out);
+        if out.exists() { return Err(format!("{} exists already; choose a new folder", out.display())); }
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let r = pup::unpack(&pup::with_partner(&files), &out, &|_| {})?;
+        println!("version {}: {} files in {}, {} of {} programs encrypted", r.version.as_deref().unwrap_or("unknown"), r.files, r.folders.join(" and "), r.encrypted, r.programs);
+        return Ok(());
+    }
     if let Some(i) = a.iter().position(|x| x == "--install") {
         prepare_storage(&firmware())?;
         let busy = appdb::hold("runtime/installing.lock");

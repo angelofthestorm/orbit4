@@ -23,6 +23,11 @@ mod crypto;
 mod pkg_keys;
 #[path = "../update.rs"]
 mod update;
+#[path = "../inflate.rs"]
+mod inflate;
+#[path = "../pup.rs"]
+#[allow(dead_code)]
+mod pup;
 
 type H = *mut c_void;
 type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
@@ -278,7 +283,7 @@ struct Notice { text: String, bad: bool, button: Option<(&'static str, Act)>, si
 const C_INSTALL: usize = 100; const C_FIRMWARE: usize = 101; const C_FOLDER: usize = 102; const C_REFRESH: usize = 104;
 const C_BOOT_MENU: usize = 110; const C_START: usize = 111; const C_STOP: usize = 112; const C_RESET: usize = 113; const C_STOP_INST: usize = 114;
 const C_GPU: usize = 120; const C_SOFT: usize = 121; const C_COMPARE: usize = 122; const C_QUICK: usize = 123;
-const C_SAVES: usize = 130; const C_GAMES_DIR: usize = 131; const C_REGISTER: usize = 132; const C_FW_DIR: usize = 133; const C_DROP_DIR: usize = 134;
+const C_SAVES: usize = 130; const C_GAMES_DIR: usize = 131; const C_REGISTER: usize = 132; const C_FW_DIR: usize = 133; const C_DROP_DIR: usize = 134; const C_PUP: usize = 135;
 const C_LOGFILE: usize = 140; const C_SHOTS: usize = 141;
 const C_GRID: usize = 150; const C_LIST: usize = 151; const C_SORT: usize = 152; const C_MORE: usize = 153;
 const C_OPEN_GAME: usize = 170; const C_COPY_ID: usize = 171; const C_FINISH: usize = 172; const C_UNINSTALL: usize = 173;
@@ -515,7 +520,7 @@ impl App {
             C_AUTO => self.updates,
             C_INSTALL => self.run.as_ref().is_none_or(|r| r.task != Task::Firmware),
             C_FINISH => self.selected().is_some_and(|g| g.broken.is_some()) && self.inst.is_none(),
-            C_FIRMWARE | C_RESET | C_REGISTER => self.run.is_none() && self.inst.is_none(),
+            C_FIRMWARE | C_PUP | C_RESET | C_REGISTER => self.run.is_none() && self.inst.is_none(),
             C_UNINSTALL => self.run.is_none() && self.inst.is_none() && self.selected().is_some(),
             _ => true,
         }
@@ -866,7 +871,7 @@ impl App {
                 ("Home screen", "If a game is missing from the PS4 home screen, list them all again.".into(), vec![("Update list", C_REGISTER, false)]),
             ]),
             ("Console", vec![
-                ("Firmware", fw, vec![("Choose dump\u{2026}", C_FIRMWARE, false), ("Open", C_FW_DIR, false)]),
+                ("Firmware", fw, vec![("Choose dump\u{2026}", C_FIRMWARE, false), ("Choose PUP\u{2026}", C_PUP, false), ("Open", C_FW_DIR, false)]),
                 ("Users and saved data", "Accounts and game saves of this console.".into(), vec![("Open", C_SAVES, false)]),
                 ("Factory reset", "Back to a new console. Games stay, and the old state is kept in a folder.".into(), vec![("Reset\u{2026}", C_RESET, false)]),
             ]),
@@ -1166,8 +1171,8 @@ impl App {
         self.fw_version = None;
         self.refresh();
         match FW_RESULT.lock().unwrap().take() {
-            Some(Ok(v)) => self.tell(format!("Firmware {v} is installed."), false, None),
-            Some(Err(e)) => self.tell(format!("The firmware was not installed: {e}"), true, None),
+            Some(Ok(v)) => { let own = self.root.join("firmware"); if own.exists() { self.firmware = own; } self.fw_version = firmware_version(&self.firmware); self.tell(format!("Firmware {v} is installed."), false, None); }
+            Some(Err(e)) => { self.tell("The firmware was not installed. Nothing was changed.", true, None); message(self.hwnd, &format!("The firmware was not installed: {e}."), 0x30); }
             None => {}
         }
     }
@@ -1196,7 +1201,7 @@ impl App {
     }
     fn install_paths(&mut self, files: Vec<String>) {
         if files.is_empty() { return; }
-        if files.iter().any(|f| f.to_lowercase().ends_with(".pup")) { pup_message(self.hwnd); return; }
+        if files.iter().any(|f| pup::named(f)) { self.install_pup(files.into_iter().filter(|f| pup::named(f)).collect()); return; }
         if let Some(f) = files.iter().find(|f| !Path::new(f).is_dir() && !f.to_lowercase().ends_with(".pkg")) {
             let n = Path::new(f).file_name().unwrap_or_default().to_string_lossy().into_owned();
             self.tell(format!("{n} is not a PS4 package. Add .pkg files, or folders that hold them."), true, None); return;
@@ -1255,11 +1260,7 @@ impl App {
         let Some(dir) = pick_folder(self.hwnd, "Choose a decrypted dump of your console: the folder that holds system, system_ex and preinst.") else { return };
         let ok = ["system_ex/app/NPXS20001/eboot.bin", "system/common/lib", "system/vsh/SceShellCore.elf"].iter().all(|p| dir.join(p).exists());
         if !ok { message(self.hwnd, &format!("{}\ndoes not look like a console dump: it needs system/common/lib, system/vsh/SceShellCore.elf and system_ex/app/NPXS20001/eboot.bin.", dir.display()), 0x30); return; }
-        if let Ok(b) = std::fs::read(dir.join("system_ex/app/NPXS20001/eboot.bin")) {
-            if b.starts_with(&[0x4f, 0x15, 0x3d, 0x1d]) && !b.windows(4).any(|x| x == b"\x7fELF") {
-                message(self.hwnd, "The home menu's program in that folder is still encrypted. Dump it from the console with decryption (GoldHEN's FTP does this).", 0x30); return;
-            }
-        }
+        if let Err(e) = pup::check(&dir) { message(self.hwnd, &format!("This firmware cannot be used: {e}.\n\nDump it from the console with decryption (GoldHEN's FTP does this)."), 0x30); return; }
         let ver = firmware_version(&dir).unwrap_or("unknown".into());
         if !confirm(self.hwnd, &format!("Install firmware {ver} from\n{}?\n\nThe current firmware folder is kept beside it as firmware.old-<time>; nothing is deleted.", dir.display())) { return; }
         let (root, fw) = (self.root.clone(), self.firmware.clone());
@@ -1280,6 +1281,29 @@ impl App {
             BUSY.store(false, Relaxed);
         });
         self.firmware = self.root.join("firmware");
+    }
+    fn choose_pup(&mut self) {
+        let files = open_files(self.hwnd, "Decrypted PS4 update files (*.PUP.dec, *.PUP)\0*.pup.dec;*.pup\0All files\0*.*\0\0", "Choose PS4UPDATE1.PUP.dec and PS4UPDATE2.PUP.dec");
+        if !files.is_empty() { self.install_pup(files); }
+    }
+    fn install_pup(&mut self, files: Vec<String>) {
+        if !self.enabled(C_PUP) { self.tell("Stop the PS4 and wait for installs to finish, then install the firmware.", true, None); return; }
+        let files = pup::with_partner(&files.iter().map(PathBuf::from).collect::<Vec<_>>());
+        let names = files.iter().map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+        if !confirm(self.hwnd, &format!("Install the PS4 system software in these files?\n\n{names}\n\nOrbit4 checks first that it can run. The current firmware folder is kept beside it as firmware.old-<time>; nothing is deleted.")) { return; }
+        let (root, fw) = (self.root.clone(), self.firmware.clone());
+        COPIED.store(0, Relaxed);
+        self.run = Some(Running { job: unsafe { CreateJobObjectW(null_mut(), null_mut()) }, label: "Installing firmware".into(), id: None, task: Task::Firmware, start: Instant::now(), readers: Default::default() });
+        BUSY.store(true, Relaxed);
+        std::thread::spawn(move || {
+            say(&format!("> installing firmware from {}", names.replace('\n', " and ")));
+            let r = pup::install(&files, &root, &fw, &|n| COPIED.store(n, Relaxed));
+            if let Err(e) = &r { say(&format!("the firmware was not installed: {e}")); }
+            *FW_RESULT.lock().unwrap() = Some(r.map(|_| firmware_version(&root.join("firmware")).unwrap_or("unknown".into())));
+            BUSY.store(false, Relaxed);
+        });
+        self.notice = None;
+        self.redraw();
     }
     fn factory_reset(&mut self) {
         if !confirm(self.hwnd, "Factory reset?\n\nUsers, settings, saved data and the home screen go back to the state a new console leaves the factory in, and first-time setup runs again on the next boot. Installed games stay installed.\n\nNothing is deleted: the old state moves to runtime/before-reset-<time>.") { return; }
@@ -1304,6 +1328,7 @@ impl App {
         match cmd {
             C_INSTALL => self.install(),
             C_FIRMWARE => self.install_firmware(),
+            C_PUP => self.choose_pup(),
             C_FOLDER => open(&self.root),
             C_REFRESH => { self.fw_version = None; self.refresh(); }
             C_BOOT_MENU => self.boot_menu(),
@@ -1478,9 +1503,6 @@ unsafe fn wrap(dc: H, font: H, s: &str, mut r: Rect, c: u32) -> i32 {
 fn message(h: H, s: &str, kind: u32) { unsafe { MessageBoxW(h, w(s).as_ptr(), w("Orbit4").as_ptr(), kind); } }
 fn confirm(h: H, s: &str) -> bool { unsafe { MessageBoxW(h, w(s).as_ptr(), w("Orbit4").as_ptr(), 0x4 | 0x30 | 0x100) == 6 } }
 fn open(p: &Path) { unsafe { ShellExecuteW(null_mut(), w("open").as_ptr(), w(&p.to_string_lossy()).as_ptr(), null_mut(), null_mut(), 1); } }
-fn pup_message(h: H) {
-    message(h, "PS4 update files (.pup) cannot be installed.\n\nSony encrypts them, and the programs inside them, with keys that exist only inside the console's security processor; they have never been published. Install the firmware from a decrypted dump of your own console instead (Settings, Firmware).", 0x30);
-}
 fn open_files(h: H, filter: &str, title: &str) -> Vec<String> {
     let mut buf = vec![0u16; 65536];
     let (f, t) = (filter.encode_utf16().collect::<Vec<u16>>(), w(title));
@@ -1710,12 +1732,13 @@ fn main() {
         if args.first().is_some_and(|x| x == "--updated") { a.tell(format!("Orbit4 is now version {}.", update::VERSION), false, Some(("What\u{2019}s new", Act::Cmd(C_NEWS)))); }
         if !a.core.exists() { let t = format!("The emulator is missing: {}", a.core.display()); a.tell(t, true, None); }
         a.refresh();
-        if std::env::args().skip(1).any(|x| x.to_lowercase().ends_with(".pup")) { pup_message(hwnd); }
         SetWindowPos(hwnd, null_mut(), 0, 0, (1400.0 * s) as i32, (820.0 * s) as i32, 0x2 | 0x4);
         if let [l, t, r, b, max] = place[..] {
             SetWindowPlacement(hwnd, &Placement { size: 44, show: if max == 1 { 3 } else { 1 }, min: [-1; 2], max: [-1; 2], normal: Rect { l, t, r, b }, ..Default::default() });
         } else { ShowWindow(hwnd, 1); }
         DragAcceptFiles(hwnd, 1);
+        let pups: Vec<String> = args.into_iter().filter(|x| pup::named(x)).collect();
+        if !pups.is_empty() { a.install_pup(pups); }
         a.install_paths(std::env::args().skip(1).filter(|x| x.to_lowercase().ends_with(".pkg") || Path::new(x).is_dir()).collect());
         SetTimer(hwnd, 1, 250, null_mut());
         let mut msg = [0u64; 6];

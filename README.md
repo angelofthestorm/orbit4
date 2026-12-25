@@ -11,6 +11,7 @@ Orbit4 is not affiliated with or endorsed by Sony Interactive Entertainment. It 
 ## What works
 
 - The PS4 home menu: users, settings, notifications, quick menu, on-screen keyboard
+- Installing system software from a console dump, or from decrypted update files whose programs are decrypted too
 - Installing games, updates and add-ons from `.pkg` files, with progress and recovery from interrupted installs
 - Starting, suspending, resuming and closing games from the menu
 - Rest mode with a game open
@@ -28,7 +29,7 @@ Tried another game? [Report how it runs](https://github.com/angelofthestorm/orbi
 
 - Signing in to PlayStation Network, and anything that needs it: the Store, friends, messages, Sony's avatar pictures. Do not enter your PSN password in Orbit4.
 - Packages bought from the PlayStation Store. They are encrypted for one console. Only fake-signed packages can be installed.
-- `.pup` update files. The firmware has to be a decrypted dump.
+- Official `.pup` update files, and most `.PUP.dec` files. The programs inside them are still encrypted. Orbit4 checks this and says so.
 
 ## Getting the home menu running
 
@@ -38,7 +39,7 @@ Tried another game? [Report how it runs](https://github.com/angelofthestorm/orbi
 - About 1.2 GB of free space for the firmware, plus room for your games
 - A decrypted firmware dump from your own PS4
 
-Development was done with system software **12.02**. Other versions are untested, and the menu may not start with them.
+System software **12.02** and **14.02** have been tested. Other versions may not start.
 
 ### 1. Dump the firmware from your console
 
@@ -50,7 +51,7 @@ Copy these three folders from your PS4, keeping their structure:
 | `system_ex` | 370 MB |
 | `preinst` | 65 MB |
 
-The program files must be **decrypted** while they are copied. The FTP server in GoldHEN can do this. A `.pup` update file cannot be used, because its contents are encrypted.
+The program files must be **decrypted** while they are copied. The FTP server in GoldHEN can do this. An official `.pup` update file cannot be used, because its contents are encrypted.
 
 These files must exist in the dump:
 
@@ -68,8 +69,8 @@ The [Releases page](https://github.com/angelofthestorm/orbit4/releases) has two 
 
 | File | What it is |
 |---|---|
-| `Orbit4-0.2.10-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
-| `Orbit4-0.2.10-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
+| `Orbit4-0.2.11-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
+| `Orbit4-0.2.11-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
 
 Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data.
 
@@ -101,6 +102,21 @@ Orbit4\
 ```
 
 You can also open `Orbit4.exe` and use **Settings > Firmware > Choose dump...**, which checks the dump and copies it for you.
+
+#### Decrypted update files
+
+**Settings > Firmware > Choose PUP...** installs system software from `PS4UPDATE1.PUP.dec` and `PS4UPDATE2.PUP.dec`. You can also drop them on the window. Keep both in one folder: choosing either is enough.
+
+This only works when the programs inside are decrypted as well. In most `.PUP.dec` files only the outer container is, and Orbit4 refuses those without changing your current firmware. These files also have no `preinst` folder, which holds fonts, so Orbit4 keeps the one you already have.
+
+From a terminal:
+
+```powershell
+bin\orbit4.exe --install-firmware "PS4UPDATE1.PUP.dec" "PS4UPDATE2.PUP.dec"
+bin\orbit4.exe --unpack-firmware "new folder" "PS4UPDATE1.PUP.dec"
+```
+
+The second command only extracts the files, encrypted or not.
 
 ### 3. Start the menu
 
@@ -148,8 +164,9 @@ When a game asks for text, the PS4's own on-screen keyboard opens, also in games
 |---|---|
 | `factory/fs cannot be copied` | This is a fault in 0.2.1 and older. Install the latest version over it |
 | `the firmware is incomplete` | A file is missing from the dump, or `firmware` has an extra folder inside it. `firmware\system` must exist directly |
-| `is still encrypted or from an unsupported firmware version` | Dump the firmware again with decryption turned on. Only 12.02 has been tested |
-| "The home menu's program in that folder is still encrypted" | Dump the firmware again with decryption turned on |
+| `is still encrypted or from an unsupported firmware version` | Dump the firmware again with decryption turned on. 12.02 and 14.02 have been tested |
+| "This firmware cannot be used: ... is still encrypted" | Dump the firmware again with decryption turned on |
+| "... of the ... programs in this update are still encrypted" | Only the outside of the update files was decrypted. Use a decrypted dump from your console |
 | Nothing responds to the keyboard | Click the emulator's window, then press **P** |
 | Pictures look wrong | Try **Settings > Renderer > Software**. It is much slower |
 | A game is missing from the home screen | Use **Settings > Home screen > Update list** |
@@ -183,7 +200,7 @@ The last command creates the installer and the portable zip in `release`. Run it
 Each release lists the SHA-256 of both files. To compare yours:
 
 ```powershell
-Get-FileHash Orbit4-0.2.10-windows-x64-portable.zip
+Get-FileHash Orbit4-0.2.11-windows-x64-portable.zip
 ```
 
 You can also read the code in the portable copy's `source` folder and build it yourself with `cargo build --release`. Your programs will not be identical to the released ones, because each build records its time, an ID and folder paths.
