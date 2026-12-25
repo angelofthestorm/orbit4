@@ -259,7 +259,7 @@ impl Level {
         if i.dfmt < 35 { return fetch((self.at + offset(i.tiling, x as u64, y as u64, self.pitch, n)) as *const u8, i.dfmt, i.nfmt); }
         let p = self.at + offset(i.tiling, x as u64 / 4, y as u64 / 4, self.pitch, n);
         let slot = &mut g.blocks[(p / 8 % 512) as usize];
-        if slot.0 != p { *slot = (p, block(p as *const u8, i.dfmt)); }
+        if slot.0 != p { *slot = (p, block(p as *const u8, i.dfmt)); g.decoded = true; }
         let v = slot.1[(y as usize % 4) * 4 + x as usize % 4];
         let t = srgb8();
         let f = |b: u32| v >> b & 255;
@@ -287,7 +287,7 @@ impl Level {
             How::Block => {
                 let p = self.place(x / 4, y / 4);
                 let slot = &mut g.blocks[(p / 8 % 512) as usize];
-                if slot.0 != p { *slot = (p, block(p as *const u8, self.img.dfmt)); }
+                if slot.0 != p { *slot = (p, block(p as *const u8, self.img.dfmt)); g.decoded = true; }
                 bytes4(slot.1[(y as usize % 4) * 4 + x as usize % 4])
             }
             How::Other => { let t = self.texel(g, x, y); _mm_loadu_ps(t.as_ptr() as *const f32) }

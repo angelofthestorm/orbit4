@@ -6,7 +6,7 @@ Every result comes from a real test. Games that are not listed have not been tes
 |---|---|---|---|---|---|---|---|---|
 | Dead Cells | CUSA11253 | US | In game | 60 fps | 01.00 | 0.2.0 | 2026-12-24 | Runs start and play. Not tested beyond the first area. |
 | Gimmick! 2 | CUSA50059 | US | In game | 60 fps | 01.00 | 0.2.0 | 2026-12-24 | Slows to between 4 and 30 fps while the star is out. Only the first level is tested. |
-| Minecraft | CUSA00744 | US | In game | 40 to 60 fps | 03.26 | 0.2.0 | 2026-12-24 | Worlds load and play. Saved worlds are missing from the list after a restart. |
+| Minecraft | CUSA00744 | US | In game | 50 to 60 fps | 01.00, 03.26 | 0.2.6 | 2026-12-24 | Worlds load and play, with or without the update. With update 03.26, saved worlds are missing from the list after a restart. |
 
 ## What each status means
 

@@ -15,11 +15,14 @@ impl Regs {
     fn set(&mut self, r: u32, v: u32) { if let Some(x) = self.0.get_mut(r as usize) { *x = v; } }
 }
 #[derive(Default)]
-pub struct Gpu { tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64)>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64 }
+pub struct Gpu { tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64), std::hash::BuildHasherDefault<crate::gcn::Hash>>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64 }
 pub static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 pub static TRACE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn tracing() -> bool { trace_frame() }
-fn trace_frame() -> bool {
+static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline(always)]
+fn trace_frame() -> bool { TRACING.load(std::sync::atomic::Ordering::Relaxed) }
+fn trace_now() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static AT: AtomicU64 = AtomicU64::new(u64::MAX);
     static UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -85,7 +88,14 @@ pub fn summary(frames: u64) {
     for (k, n) in sk.iter() { log!("   skipped {:.1} x {k}", *n as f64 / frames.max(1) as f64); }
 }
 pub static TIMES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-pub static BY_PACKET: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+pub static BY_PACKET: [std::sync::atomic::AtomicU64; 0x108] = [const { std::sync::atomic::AtomicU64::new(0) }; 0x108];
+#[inline(always)]
+pub fn ticks() -> u64 { unsafe { std::arch::x86_64::_rdtsc() } }
+pub fn tick_length() -> f64 {
+    static FROM: std::sync::OnceLock<(u64, Instant)> = std::sync::OnceLock::new();
+    let from = FROM.get_or_init(|| { let f = (ticks(), Instant::now()); std::thread::sleep(std::time::Duration::from_millis(5)); f });
+    from.1.elapsed().as_nanos() as f64 / (ticks() - from.0).max(1) as f64
+}
 struct Spent(usize, Instant);
 impl Drop for Spent { fn drop(&mut self) { spent(self.0, self.1); } }
 fn spent(i: usize, from: Instant) { TIMES[i].fetch_add(from.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
@@ -156,6 +166,7 @@ unsafe fn ce_run(at: u64, dwords: u64, depth: u32) {
 pub static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub unsafe fn run(at: u64, dwords: u64) {
     RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TRACING.store(trace_now(), std::sync::atomic::Ordering::Relaxed);
     let t = Instant::now();
     crate::raster::card::tick();
     GPU.lock().unwrap().get_or_insert_with(Gpu::default).buffer(at, dwords, 0);
@@ -184,10 +195,10 @@ impl Gpu {
     }
     unsafe fn packet(&mut self, op: u8, a: &[u32], depth: u32) {
         if matches!(op, 0x3f | 0x33) { return self.packet_inner(op, a, depth); }
-        let t = Instant::now();
+        let t = ticks();
         let key = if matches!(op, 0x27 | 0x2d | 0x35) { 0x100 | (self.reg(0xa202) >> 4 & 7) } else { op as u32 };
         self.packet_inner(op, a, depth);
-        *BY_PACKET.lock().unwrap().entry(key).or_default() += t.elapsed().as_nanos() as u64;
+        BY_PACKET[key as usize].fetch_add(ticks().saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
     }
     unsafe fn packet_inner(&mut self, op: u8, a: &[u32], depth: u32) {
         let addr = |lo: usize| a.get(lo).copied().unwrap_or(0) as u64 | (a.get(lo + 1).copied().unwrap_or(0) as u64 & 0xffff) << 32;
@@ -303,7 +314,7 @@ impl Gpu {
             Some(at) => {
                 let wide = self.index_type & 3 == 1;
                 if !mem::readable(at, count as u64 * if wide { 4 } else { 2 }) { return; }
-                Some((0..count as u64).map(|i| if wide { *((at + i * 4) as *const u32) } else { *((at + i * 2) as *const u16) as u32 }).collect())
+                Some((at, wide))
             }
         };
         let regs = &self.regs;

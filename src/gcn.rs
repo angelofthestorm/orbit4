@@ -54,22 +54,51 @@ impl Program {
     pub fn stores(&self) -> bool { self.insts.iter().any(|n| match n.f { F::Mtbuf => n.op >= 4, F::Mubuf => matches!(n.op, 4..=7 | 24..=31 | 48..=59), F::Mimg => matches!(n.op, 8 | 9), _ => false }) }
     pub unsafe fn current(&self) -> bool { mem::readable(self.base, self.code.len() as u64 * 4) && std::slice::from_raw_parts(self.base as *const u32, self.code.len()) == self.code }
 }
-static CACHE: Mutex<Vec<Arc<Program>>> = Mutex::new(Vec::new());
+static CACHE: Mutex<Option<Quick<u64, (Arc<Program>, (u64, u64))>>> = Mutex::new(None);
+pub type Quick<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Hash>>;
+#[derive(Default)]
+pub struct Hash(u64);
+impl Hash { #[inline] fn add(&mut self, v: u64) { self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95); } }
+impl std::hash::Hasher for Hash {
+    #[inline]
+    fn finish(&self) -> u64 { let h = self.0 ^ self.0 >> 32; h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ h >> 29 }
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        let mut c = b.chunks_exact(8);
+        for w in &mut c { self.add(u64::from_le_bytes(w.try_into().unwrap())); }
+        let r = c.remainder();
+        if !r.is_empty() { let mut w = [0; 8]; w[..r.len()].copy_from_slice(r); self.add(u64::from_le_bytes(w)); }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) { self.add(v as u64); }
+    #[inline]
+    fn write_u32(&mut self, v: u32) { self.add(v as u64); }
+    #[inline]
+    fn write_u64(&mut self, v: u64) { self.add(v); }
+    #[inline]
+    fn write_usize(&mut self, v: usize) { self.add(v as u64); }
+}
 pub fn program(at: u64) -> Option<Arc<Program>> {
     let mut c = CACHE.lock().unwrap();
-    if let Some(i) = c.iter().position(|p| p.base == at) { if unsafe { c[i].current() } { return Some(c[i].clone()); } c.swap_remove(i); }
+    let c = c.get_or_insert_with(Default::default);
+    let now = (crate::gpu::RUNS.load(std::sync::atomic::Ordering::Relaxed), crate::raster::WROTE.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some((p, when)) = c.get_mut(&at) {
+        if *when == now || unsafe { p.current() } { *when = now; return Some(p.clone()); }
+        c.remove(&at);
+    }
     let p = Arc::new(unsafe { Program::load(at)? });
-    c.push(p.clone());
+    c.insert(at, (p.clone(), now));
     Some(p)
 }
 
-pub struct Guest { ok: Vec<(u64, u64)>, wok: Vec<(u64, u64)>, pub blocks: Vec<(u64, [u32; 16])>, needed: Vec<(u64, u64)>, gen: u64 }
+pub struct Guest { ok: Vec<(u64, u64)>, wok: Vec<(u64, u64)>, pub blocks: Vec<(u64, [u32; 16])>, pub decoded: bool, needed: Vec<(u64, u64)>, gen: u64 }
 impl Guest {
-    pub fn new() -> Guest { Guest { ok: vec![], wok: vec![], blocks: vec![(0, [0; 16]); 512], needed: vec![], gen: 0 } }
-    pub fn reset(&mut self) { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.gen = 0; for b in &mut self.blocks { b.0 = 0; } }
+    pub fn new() -> Guest { Guest { ok: vec![], wok: vec![], blocks: vec![(0, [0; 16]); 512], decoded: false, needed: vec![], gen: 0 } }
+    pub fn reset(&mut self) { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.gen = 0; self.forget(); }
+    fn forget(&mut self) { if std::mem::take(&mut self.decoded) { for b in &mut self.blocks { b.0 = 0; } } }
     pub fn begin(&mut self, dispatch: u64) {
         if self.gen != dispatch { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.gen = dispatch; }
-        for b in &mut self.blocks { b.0 = 0; }
+        self.forget();
     }
     fn need(&mut self, a: u64, n: u64) {
         if self.needed.iter().any(|r| a >= r.0 && a + n <= r.1) { return; }

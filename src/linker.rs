@@ -20,7 +20,7 @@ struct Reloc { at: u64, kind: u32, addend: i64, sym: Option<Sym> }
 #[derive(Clone, Debug)]
 struct Sym { nid: String, lib: String, kind: u8, bind: u8, value: u64, defined: bool }
 
-pub struct World { pub mods: Vec<Module>, pub missing: Vec<String>, pub unresolved: Vec<(String, String, String)>, tls_total: u64, tls_count: u32, table: Option<HashMap<String, Vec<(String, u64)>>>, indexed: usize }
+pub struct World { pub mods: Vec<Module>, pub missing: Vec<String>, pub unresolved: Vec<(String, String, String)>, tls_total: u64, tls_count: u32, table: Option<HashMap<String, Vec<(String, u64, usize)>>>, indexed: usize }
 pub static WORLD: RwLock<World> = RwLock::new(World { mods: vec![], missing: vec![], unresolved: vec![], tls_total: 0, tls_count: 0, table: None, indexed: 0 });
 static DIRS: RwLock<Vec<(PathBuf, String)>> = RwLock::new(vec![]);
 
@@ -319,16 +319,17 @@ fn relocate(w: &mut World, idx: usize) -> Result<(), String> {
     let gate = w.mods[idx].base + w.mods[idx].size;
     let mut found: Vec<Option<u64>> = vec![];
     {
+        let own: HashSet<usize> = w.mods[idx].needed.iter().filter_map(|n| { let s = stem(n); w.mods.iter().position(|m| stem(&m.name) == s) }).collect();
         let table = w.table.get_or_insert_with(HashMap::new);
-        for m in &w.mods[w.indexed..] {
-            for ((n, l), (a, _)) in &m.exports { table.entry(n.clone()).or_default().push((l.clone(), *a)); }
+        for (i, m) in w.mods.iter().enumerate().skip(w.indexed) {
+            for ((n, l), (a, _)) in &m.exports { table.entry(n.clone()).or_default().push((l.clone(), *a, i)); }
         }
         w.indexed = w.mods.len();
         for r in &relocs {
             found.push(match &r.sym {
                 None => Some(0),
                 Some(y) if y.defined => Some(w.mods[idx].base + y.value),
-                Some(y) => table.get(&y.nid).and_then(|v| v.iter().find(|e| e.0 == y.lib).or(v.first())).map(|e| e.1),
+                Some(y) => table.get(&y.nid).and_then(|v| v.iter().find(|e| e.0 == y.lib && own.contains(&e.2)).or(v.iter().find(|e| e.0 == y.lib)).or(v.first())).map(|e| e.1),
             });
         }
     }

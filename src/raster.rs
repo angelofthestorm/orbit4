@@ -374,7 +374,8 @@ pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) {
 }
 pub static SKIPPED: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
 fn skip(ps: u64, why: &str) { *SKIPPED.lock().unwrap().entry(format!("ps {ps:#x}: {why}")).or_default() += 1; }
-pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<Vec<u32>>, count: u32, instances: u32) {
+pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, index: Option<(u64, bool)>, count: u32, instances: u32) {
+    let load = || index.map(|(at, wide)| (0..count as u64).map(|i| if wide { *((at + i * 4) as *const u32) } else { *((at + i * 2) as *const u16) as u32 }).collect::<Vec<u32>>());
     let began = std::time::Instant::now();
     for slot in 0..8 { fast_clear(reg, slot); }
     fast_depth_clear(reg);
@@ -395,7 +396,7 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<V
         if cleared { return; }
         if let Some(vp) = gcn::program(vs).filter(|p| p.stores()) {
             let user: Vec<u32> = (0..(reg(0x2c4b) >> 1 & 31).min(16)).map(|i| reg(0x2c4c + i)).collect();
-            let ids = indices.unwrap_or_else(|| (0..count).collect());
+            let ids = load().unwrap_or_else(|| (0..count).collect());
             LAZY.lock().unwrap().0 = true;
             LAZY.lock().unwrap().1.clear();
             card::tick();
@@ -439,7 +440,7 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<V
         let (Some(es), Some(gs)) = (code(0x2cc8), code(0x2c88)) else { skip(ps, "geometry programs cannot be read"); return };
         let stages = Stages { es, esuser: user(0x2ccc, reg(0x2ccb)), gs, gsuser: user(0x2c8c, reg(0x2c8b)), copy: vp, copyuser: vuser.clone(), most: reg(0xa2ce).clamp(1, 1024) as usize };
         if reg(0xa29b) & 63 != 2 { skip(ps, "geometry program without triangles"); gcn::note(format!("geometry programs that make primitive type {} are skipped", reg(0xa29b) & 63)); return; }
-        let ids = indices.unwrap_or_else(|| (0..count).collect());
+        let ids = load().unwrap_or_else(|| (0..count).collect());
         let Some((pos, params, tris)) = stages.run(prim, &ids, instances, reg(0xa102), nparam) else { skip(ps, "geometry program failed"); gcn::note(format!("geometry program {:#x} failed", stages.gs.base)); return };
         d.params = params;
         let layered = reg(0xa207) >> 18 & 1 == 1;
@@ -461,7 +462,8 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<V
         }
         return;
     }
-    if matches!(prim, 4 | 6) {
+    let mut indices = if prim == 4 { None } else { load() };
+    if matches!(prim, 4 | 5 | 6 | 0x13) {
         let set = setup(reg);
         let cl = reg(0xa204);
         if set.su & 3 == 3 { return; }
@@ -471,8 +473,17 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<V
             None => None,
         };
         if set.vte >> 8 & 1 == 0 && set.vte >> 10 & 1 == 1 && (vp.calls().is_none() || fetch.is_some()) {
+            let n = indices.as_ref().map_or(count, |ix| ix.len() as u32);
+            let quads = prim == 0x13 && indices.is_none();
+            let listed: Option<Vec<u32>> = match prim {
+                0x13 if !quads => Some((0..n / 4).flat_map(|i| [0, 1, 2, 0, 2, 3].map(|k| i * 4 + k)).collect()),
+                5 => Some((2..n).flat_map(|i| [0, i - 1, i]).collect()),
+                _ => None,
+            }.map(|l: Vec<u32>| match &indices { Some(ix) => l.into_iter().map(|i| ix[i as usize]).collect(), None => l });
+            if quads && n < 4 || listed.as_ref().is_some_and(|l| l.is_empty()) { return; }
             let hw = card::Hw {
-                vs: vp.clone(), fetch, user: vuser.clone(), indices: indices.as_deref(), count, instances, offset: reg(0xa102), place: set.place, prim,
+                vs: vp.clone(), fetch, user: vuser.clone(), indices: listed.as_deref().or(indices.as_deref()), index: index.filter(|_| prim == 4), count: if quads { n / 4 * 6 } else { count }, quads,
+                instances, offset: reg(0xa102), place: set.place, prim: if prim == 6 { 6 } else { 4 },
                 cull: match set.su & 3 { 1 => 2, 2 => 3, _ => 1 }, ccw: set.su >> 2 & 1 == 0, depth_clip: cl >> 16 & 1 == 0 && cl >> 26 & 3 == 0,
             };
             if card::draw_hw(&d, ps, &hw) == card::Did::All {
@@ -483,6 +494,7 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, indices: Option<V
             }
         }
     }
+    if prim == 4 { indices = load(); }
     let mut ids = vec![];
     let order: Vec<u32> = match &indices {
         None => { ids.extend(0..count); (0..count).collect() }
@@ -564,7 +576,7 @@ pub fn report(frames: u64, over: std::time::Duration) {
     crate::log!("speed: {:.1} frames a second, {:.1} ms of drawing per frame, longest frame {:.0} ms", frames as f64 / over.as_secs_f64(), ms(v.iter().map(|e| e.1.0).sum()), WORST.swap(0, Relaxed) as f64 / 1e3);
     let g = crate::gpu::TIMES.each_ref().map(|t| ms(t.swap(0, Relaxed)));
     crate::log!("   each frame takes {:.1} ms, of which the GPU's work {:.1} ms (compute shaders {:.1}, copies {:.1}, waiting on memory {:.1})", over.as_secs_f64() * 1e3 / frames as f64, g[0], g[1], g[2], g[3]);
-    let mut p: Vec<(u32, u64)> = std::mem::take(&mut *crate::gpu::BY_PACKET.lock().unwrap()).into_iter().collect();
+    let mut p: Vec<(u32, u64)> = crate::gpu::BY_PACKET.iter().enumerate().map(|(k, v)| (k as u32, (v.swap(0, Relaxed) as f64 * crate::gpu::tick_length()) as u64)).filter(|p| p.1 != 0).collect();
     p.sort_by_key(|e| std::cmp::Reverse(e.1));
     let name = |k: u32| if k >= 0x100 { format!("draws in colour mode {}", k & 0xff) } else { format!("packet {k:#x}") };
     crate::log!("   by packet: {}", p.iter().take(8).map(|(k, n)| format!("{} {:.1} ms", name(*k), ms(*n))).collect::<Vec<_>>().join(", "));

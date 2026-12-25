@@ -42,7 +42,7 @@ pub fn code_place(len: u64) -> Option<u64> {
 pub fn map_code(o: &crate::local::Shm, at: u64, prot: u32) -> Option<u64> {
     let end = at + up(o.size(), PAGE);
     if !in_shared(at) || end > arena() + SHARED + SHARED_SIZE { return None; }
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     if m.range(..end).next_back().is_some_and(|(_, r)| r.end > at) || !o.map_at(at) { return None; }
     m.insert(at, Region { end, prot: prot | 3, name: o.name.clone(), phys: None });
     Some(at)
@@ -50,7 +50,7 @@ pub fn map_code(o: &crate::local::Shm, at: u64, prot: u32) -> Option<u64> {
 pub fn map_shared(o: &crate::local::Shm, prot: u32) -> Option<u64> {
     let len = up(o.size(), PAGE);
     if len == 0 { return None; }
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     let mut a = arena() + SHARED;
     while a + len <= arena() + SHARED + SHARED_SIZE {
         if let Some((_, r)) = m.range(..a + len).next_back().filter(|(_, r)| r.end > a) { a = up(r.end, 0x1_0000); continue; }
@@ -80,7 +80,7 @@ pub fn map(hint: u64, len: u64, prot: u32, align: u64, fixed: bool, name: &str) 
     if len == 0 { return None; }
     let len = up(len, PAGE);
     let align = align.max(PAGE);
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     let addr = if fixed { hint } else {
         let mut a = up(if in_arena(hint, len) { hint } else { arena() + 0x1_0000_0000 }, align);
         for (s, r) in m.iter() {
@@ -105,12 +105,12 @@ pub fn map(hint: u64, len: u64, prot: u32, align: u64, fixed: bool, name: &str) 
 pub fn unmap(a: u64, len: u64) -> bool {
     let len = up(len, PAGE);
     if in_shared(a) {
-        let mut m = MAP.lock().unwrap();
+        let mut m = changing();
         if m.get(&a).is_some_and(|r| r.end <= a + len) { crate::local::unmap(a); m.remove(&a); }
         return true;
     }
     if !in_arena(a, len) || len == 0 { return false; }
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     carve(&mut m, a, a + len);
     unsafe { VirtualFree(a as _, len as usize, MEM_DECOMMIT) != 0 }
 }
@@ -119,7 +119,7 @@ pub fn protect(a: u64, len: u64, prot: u32) -> bool {
     if in_shared(a) { return true; }
     let s = a & !(PAGE - 1);
     let e = up(a + len, PAGE);
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     for (k, mut r) in carve(&mut m, s, e) { r.prot = prot; m.insert(k, r); }
     unsafe { !VirtualAlloc(s as _, (e - s) as usize, MEM_COMMIT, win_prot(prot)).is_null() }
 }
@@ -128,18 +128,18 @@ pub fn decommit(a: u64, len: u64) -> bool {
     let s = a & !(PAGE - 1);
     let e = up(a + len, PAGE);
     if !in_arena(s, e - s) { return false; }
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     for (k, mut r) in carve(&mut m, s, e) { r.prot = 0; m.insert(k, r); }
     unsafe { VirtualFree(s as _, (e - s) as usize, MEM_DECOMMIT) != 0 }
 }
 
 pub fn set_name(a: u64, len: u64, name: &str) {
-    let mut m = MAP.lock().unwrap();
+    let mut m = changing();
     if in_shared(a) { return; }
     for (k, mut r) in carve(&mut m, a, a + up(len, PAGE)) { r.name = name.into(); m.insert(k, r); }
 }
 
-pub fn set_phys(a: u64, phys: u64) { if let Some(r) = MAP.lock().unwrap().get_mut(&a) { r.phys = Some(phys); } }
+pub fn set_phys(a: u64, phys: u64) { if let Some(r) = changing().get_mut(&a) { r.phys = Some(phys); } }
 
 pub fn query(a: u64, next: bool) -> Option<(u64, Region)> {
     let m = MAP.lock().unwrap();
@@ -222,12 +222,19 @@ pub fn scan() {
     }
     crate::log!("scan: {hits} hits");
 }
+static GEN: AtomicU64 = AtomicU64::new(1);
+fn changing() -> std::sync::MutexGuard<'static, BTreeMap<u64, Region>> { let g = MAP.lock().unwrap(); GEN.fetch_add(1, Ordering::Release); g }
+thread_local!(static ASKED: std::cell::Cell<[(u64, u64, u64, u32); 16]> = const { std::cell::Cell::new([(0, 0, 0, 0); 16]) });
 pub fn readable(a: u64, len: u64) -> bool { covered(a, len, !0) }
 fn covered(a: u64, len: u64, prot: u32) -> bool {
     let Some(e) = a.checked_add(len) else { return false };
     if len == 0 { return true; }
+    let slot = (a >> 20 & 15) as usize;
+    let kept = ASKED.with(|k| unsafe { (*k.as_ptr())[slot] });
+    if kept.0 == GEN.load(Ordering::Acquire) && a >= kept.1 && e <= kept.2 && kept.3 & prot != 0 { return true; }
     let m = MAP.lock().unwrap();
-    let Some((_, r)) = m.range(..=a).next_back().filter(|(_, r)| r.end > a && r.prot & prot != 0) else { return false };
+    let Some((s, r)) = m.range(..=a).next_back().filter(|(_, r)| r.end > a && r.prot & prot != 0) else { return false };
+    ASKED.with(|k| unsafe { (*k.as_ptr())[slot] = (GEN.load(Ordering::Acquire), *s, r.end, r.prot) });
     let mut end = r.end;
     if end >= e { return true; }
     for (s, r) in m.range(end..) {
@@ -269,6 +276,22 @@ pub fn changes(a: u64, len: u64, inner: bool) -> (u32, u32) {
     }
     let i = ((s - arena()) / 4096) as usize;
     ((i..i + ((e - s) / 4096) as usize).map(|p| stamps.get(p)).max().unwrap_or(0), *now)
+}
+pub fn sweep(a: u64, len: u64) -> bool {
+    if in_shared(a) || !in_arena(a, len) { return false; }
+    let mut g = STAMPS.lock().unwrap();
+    let (now, stamps, found) = &mut *g;
+    if found.is_empty() { found.resize(1 << 16, 0); }
+    let (mut n, mut page) = (found.len(), 0u32);
+    if unsafe { GetWriteWatch(1, a as _, len as usize, found.as_mut_ptr(), &mut n, &mut page) } != 0 { return false; }
+    if n > 0 { *now += 1; }
+    for p in &found[..n] { stamps.set(((p - arena()) / 4096) as usize, *now); }
+    n < found.len()
+}
+pub fn newest(a: u64, len: u64) -> (u32, u32) {
+    let g = STAMPS.lock().unwrap();
+    let i = (((a & !4095) - arena()) / 4096) as usize;
+    ((i..i + ((up(a + len, 4096) - (a & !4095)) / 4096) as usize).map(|p| g.1.get(p)).max().unwrap_or(0), g.0)
 }
 pub fn changed_since(a: u64, len: u64, since: u32) -> Vec<(u64, u64)> {
     let (s, e) = (a & !4095, up(a + len, 4096));

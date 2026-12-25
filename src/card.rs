@@ -2,7 +2,8 @@ use super::*;
 use crate::gcn::hlsl::{self, Shader};
 use crate::texture::{Image, Sampler};
 use crate::win::{GetClientRect, GetLastError};
-use std::collections::HashMap;
+use crate::gcn::Quick as HashMap;
+use crate::gpu::ticks;
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::ptr::{null, null_mut};
@@ -75,7 +76,7 @@ struct Rt { pitch: u64, h: u64, bytes: u64, tiling: u32, storage: u32, tex: P, v
 #[derive(Clone, Copy, PartialEq)]
 enum From { Nowhere, Memory(u32), Picture(u64) }
 struct Mip { at: u64, w: u32, h: u32, pitch: u64, len: u64, from: From, checked: u64 }
-struct Tex { res: P, view: P, levels: Vec<Mip>, unpacked: bool, used: u64 }
+struct Tex { res: P, view: P, levels: Vec<Mip>, unpacked: bool, used: u64, sure: (u64, u64) }
 struct Buf { res: P, view: P, seen: u32, checked: u64, used: u64, len: u64, cut: bool }
 struct Ds { tex: P, view: P, w: u32, h: u32, version: u64, copy: Option<DsCopy> }
 struct DsCopy { tex: P, views: [P; 2], version: u64 }
@@ -84,7 +85,7 @@ struct Card {
     dev: P, ctx: P, swap: P, back: P, size: [i32; 2], round: u64, version: u64,
     targets: HashMap<u64, Rt>, textures: HashMap<Image, Tex>, buffers: std::collections::BTreeMap<u64, Buf>, samplers: HashMap<[u32; 4], P>, blends: HashMap<[u32; 8], P>,
     shaders: HashMap<usize, (Arc<Program>, Option<Arc<Shader>>)>, pipes: HashMap<(usize, String), Option<P>>, vs: HashMap<usize, P>,
-    constants: P, vertices: HashMap<u32, (P, P)>, raster: P, blit: Option<P>, blits: HashMap<u32, P>,
+    vertices: HashMap<u32, (P, P)>, raster: P, blit: Option<P>, blits: HashMap<u32, P>,
     dead: Vec<P>,
     scratch: HashMap<(u32, u32), [P; 3]>, to_depth: P,
     depths: HashMap<u64, Ds>,
@@ -95,12 +96,14 @@ struct Card {
     deep: Vec<(u64, u64, u64, u32, Vec<u8>)>,
     clears: Vec<u32>, unclear: Vec<u32>,
     heads: HashMap<Vec<u32>, Head>, quick: HashMap<Vec<u32>, P>, quick_vs: HashMap<Vec<u32>, (P, P)>,
-    gpipes: HashMap<String, Option<P>>, vconstants: P, vplace: P, indices: HashMap<u32, P>, rasters: HashMap<(u32, i32, i32), P>,
+    gpipes: HashMap<String, Option<P>>,
+    words: HashMap<(u32, u32), (P, Vec<u32>)>, bound: Option<Box<Bound>>, newer: u64, swept: HashMap<u64, (u64, bool)>, indices: HashMap<u32, P>, quads: (P, u32), rasters: HashMap<(u32, i32, i32), P>,
     shared: P, game: (u64, P, P),
 }
 pub(super) struct Hw<'a> {
-    pub vs: Arc<Program>, pub fetch: Option<Arc<Program>>, pub user: Vec<u32>, pub indices: Option<&'a [u32]>, pub count: u32, pub instances: u32,
+    pub vs: Arc<Program>, pub fetch: Option<Arc<Program>>, pub user: Vec<u32>, pub indices: Option<&'a [u32]>, pub index: Option<(u64, bool)>, pub count: u32, pub instances: u32,
     pub offset: u32, pub place: [f32; 6], pub prim: u32,
+    pub quads: bool,
     pub cull: u32, pub ccw: bool, pub depth_clip: bool,
 }
 unsafe impl Send for Card {}
@@ -152,10 +155,13 @@ unsafe fn draw_with(d: &Draw, ps: u64, hw: Option<&Hw>) -> Did {
 const BLIT: &str = "struct V { float4 p : SV_Position; float2 c : C; }; V main(uint i : SV_VertexID) { V o; o.c = float2(i << 1 & 2, i & 2); o.p = float4(o.c * float2(2, -2) + float2(-1, 1), 0.5, 1); return o; }";
 static PARTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const NAMES: [&str; 9] = ["constants", "textures", "buffers", "program text", "targets", "vertices", "fetching back", "changes", "issuing"];
-struct Clock(usize, std::time::Instant);
-fn clock(part: usize) -> Clock { Clock(part, std::time::Instant::now()) }
-impl Drop for Clock { fn drop(&mut self) { PARTS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed); } }
-fn changes(a: u64, len: u64, inner: bool) -> (u32, u32) { let _c = clock(7); mem::changes(a, len, inner) }
+struct Clock(usize, u64);
+fn clock(part: usize) -> Clock { Clock(part, ticks()) }
+impl Drop for Clock { fn drop(&mut self) { PARTS[self.0].fetch_add(ticks().saturating_sub(self.1), Relaxed); } }
+static SWEEPS: AtomicU64 = AtomicU64::new(0);
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+static SINGLE: AtomicU64 = AtomicU64::new(0);
+fn changes(a: u64, len: u64, inner: bool) -> (u32, u32) { let _c = clock(7); SINGLE.fetch_add(1, Relaxed); mem::changes(a, len, inner) }
 const MARK: u32 = 0x7fc1_2345;
 pub(super) struct Work<'a> { pub program: &'a Arc<Program>, pub cs: u64, pub user: &'a [u32], pub size: [usize; 3], pub groups: [usize; 3], pub ids: [bool; 3], pub tgsize: bool }
 pub(super) unsafe fn compute(w: &Work) -> Did {
@@ -237,7 +243,9 @@ unsafe fn compare_with(targets: &[Target], ps: u64, what: &str) {
 pub fn report(frames: u64) {
     let _ = with(|c| {
         let n = frames as f64;
-        let parts: Vec<String> = NAMES.iter().zip(&PARTS).map(|(k, v)| format!("{k} {:.2}", v.swap(0, Relaxed) as f64 / 1e6 / n)).collect();
+        let per = crate::gpu::tick_length();
+        crate::log!("   memory looked at again {:.1} times a frame, {:.1} blocks and {:.1} single ranges", (c.round - LOOKS.swap(c.round, Relaxed)) as f64 / n, SWEEPS.swap(0, Relaxed) as f64 / n, SINGLE.swap(0, Relaxed) as f64 / n);
+        let parts: Vec<String> = NAMES.iter().zip(&PARTS).map(|(k, v)| format!("{k} {:.2}", v.swap(0, Relaxed) as f64 * per / 1e6 / n)).collect();
         crate::log!("   the card's share, ms per frame: {}", parts.join(", "));
         crate::log!("   card: {:.1} textures ({:.2} MB) and {:.2} MB of buffers sent per frame, {:.1} pictures fetched back; holding {} pictures, {} textures, {} buffers, {} programs",
             c.uploads as f64 / n, c.upload_bytes as f64 / 1e6 / n, c.buffer_bytes as f64 / 1e6 / n, c.backs as f64 / n, c.targets.len(), c.textures.len(), c.buffers.len(), c.pipes.len());
@@ -365,10 +373,10 @@ impl Card {
         let r = D3D11CreateDeviceAndSwapChain(null_mut(), 1, null_mut(), 0, [0xb000u32].as_ptr(), 1, 7, if on { &desc } else { null() }, if on { &mut swap } else { null_mut() }, &mut dev, null_mut(), &mut ctx);
         if r < 0 { crate::log!("gpu: no Direct3D 11 graphics card ({r:#x}, {}); drawing with the CPU", GetLastError()); return None; }
         let mut c = Card {
-            dev, ctx, swap, back: null_mut(), size: [0; 2], round: 1, version: 1, targets: HashMap::new(), textures: HashMap::new(), buffers: std::collections::BTreeMap::new(), samplers: HashMap::new(), blends: HashMap::new(),
-            shaders: HashMap::new(), pipes: HashMap::new(), vs: HashMap::new(), constants: null_mut(), vertices: HashMap::new(), raster: null_mut(), blit: None, blits: HashMap::new(),
-            dead: vec![], depths: HashMap::new(), stencils: HashMap::new(), cleared: HashMap::new(), depth_states: HashMap::new(), uploads: 0, upload_bytes: 0, buffer_bytes: 0, backs: 0, kept: HashMap::new(), worst: HashMap::new(),
-            vshaders: HashMap::new(), vpipes: HashMap::new(), gpipes: HashMap::new(), scratch: HashMap::new(), to_depth: null_mut(), cshaders: HashMap::new(), cpipes: HashMap::new(), wrote: vec![], deep: vec![], clears: vec![], unclear: vec![], heads: HashMap::new(), quick: HashMap::new(), quick_vs: HashMap::new(), vconstants: null_mut(), vplace: null_mut(), indices: HashMap::new(), rasters: HashMap::new(),
+            dev, ctx, swap, back: null_mut(), size: [0; 2], round: 1, version: 1, targets: HashMap::default(), textures: HashMap::default(), buffers: std::collections::BTreeMap::new(), samplers: HashMap::default(), blends: HashMap::default(),
+            shaders: HashMap::default(), pipes: HashMap::default(), vs: HashMap::default(), vertices: HashMap::default(), raster: null_mut(), blit: None, blits: HashMap::default(),
+            dead: vec![], depths: HashMap::default(), stencils: HashMap::default(), cleared: HashMap::default(), depth_states: HashMap::default(), uploads: 0, upload_bytes: 0, buffer_bytes: 0, backs: 0, kept: HashMap::default(), worst: HashMap::default(),
+            vshaders: HashMap::default(), vpipes: HashMap::default(), gpipes: HashMap::default(), scratch: HashMap::default(), to_depth: null_mut(), cshaders: HashMap::default(), cpipes: HashMap::default(), wrote: vec![], deep: vec![], clears: vec![], unclear: vec![], heads: HashMap::default(), quick: HashMap::default(), quick_vs: HashMap::default(), words: HashMap::default(), bound: None, newer: 0, swept: HashMap::default(), indices: HashMap::default(), quads: (null_mut(), 0), rasters: HashMap::default(),
             shared: null_mut(), game: (0, null_mut(), null_mut()),
         };
         if crate::shell::GAME.load(Relaxed) && MODE.load(Relaxed) == 1 {
@@ -383,12 +391,8 @@ impl Card {
             }
             if handle == 0 { crate::log!("gpu: the picture cannot be shared with the menu"); } else { c.size = [1920, 1080]; crate::shell::screen(handle); }
         }
-        com!(dev, 3, &BufDesc { size: 65536, usage: 2, bind: 4, cpu: 0x10000, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut c.vconstants => *mut P);
-        com!(dev, 3, &BufDesc { size: 256, usage: 2, bind: 4, cpu: 0x10000, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut c.vplace => *mut P);
-        if c.vconstants.is_null() || c.vplace.is_null() { return None; }
-        com!(dev, 3, &BufDesc { size: 65536, usage: 2, bind: 4, cpu: 0x10000, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut c.constants => *mut P);
         com!(dev, 22, &RasterDesc { fill: 3, cull: 1, ccw: 0, bias: 0, clamp: 0.0, slope: 0.0, depth_clip: 0, scissor: 1, multi: 0, lines: 0 } => *const RasterDesc, &mut c.raster => *mut P);
-        if c.constants.is_null() || c.raster.is_null() { return None; }
+        if c.raster.is_null() { return None; }
         if on { crate::window::DIRECT.store(1, Relaxed); }
         crate::log!("gpu: drawing with the graphics card");
         Some(c)
@@ -435,6 +439,7 @@ impl Card {
         crate::log!("frame trace:   measure ps {ps:#x} {:#x}: {:.1}% not zero, sum {sum:x}, middle {:x?}, blend {:#x}, depth {:?}, stencil {:?}, clip {:?}, {} triangles, first {:?}", t.base, lit as f64 * 100.0 / n as f64, &b[mid..mid + t.bytes as usize], t.blend, d.depth.map(|z| (z.func, z.write)), d.depth.and_then(|z| z.stencil), d.clip, d.tris.len(), d.tris.first().map(|t| (t.x.map(|v| v >> 8), t.y.map(|v| v >> 8), t.z, d.corners[0].map(|c| d.params[c as usize * d.stride..][..d.stride].to_vec()))));
     }
     unsafe fn wipe(&mut self, at: u64, bits: u64) -> bool {
+        self.unbind();
         let Some(r) = self.targets.get(&at) else { return false };
         let (storage, bytes) = (r.storage, r.bytes as usize);
         if self.unclear.contains(&storage) { return false; }
@@ -520,6 +525,7 @@ impl Card {
         self.version += 1;
         let (dev, version) = (self.dev, self.version);
         let r = self.targets.get_mut(&t.base).unwrap();
+        if !r.drawn { self.newer += 1; }
         r.drawn = true;
         r.version = version;
         if let Some(v) = r.views.iter().find(|v| v.0 == view) { return Ok(v.1); }
@@ -533,6 +539,7 @@ impl Card {
         let mut key = *img;
         key.sel = 0;
         let _c = clock(1);
+        if let Some(t) = self.textures.get(&key).filter(|t| t.sure == (self.round, self.newer)) { return Ok(t.view); }
         let (storage, view, _) = texture_format(img.dfmt, img.nfmt).ok_or_else(|| format!("texture format {} {}", img.dfmt, img.nfmt))?;
         if !self.textures.contains_key(&key) {
             let mut levels = vec![];
@@ -553,7 +560,7 @@ impl Card {
             let desc = if faces > 1 || img.kind == 10 { ViewDesc { format: view, kind: 5, a: 0, b: n, c: 0, d: faces } } else { ViewDesc { format: view, kind: 4, a: 0, b: n, c: 0, d: 0 } };
             com!(self.dev, 7, res => P, &desc => *const ViewDesc, &mut v => *mut P);
             if v.is_null() { return Err("no view of the texture".into()); }
-            self.textures.insert(key, Tex { res, view: v, levels, unpacked, used: 0 });
+            self.textures.insert(key, Tex { res, view: v, levels, unpacked, used: 0, sure: (0, 0) });
         }
         let mut t = self.textures.remove(&key).unwrap();
         t.used = self.round;
@@ -574,7 +581,7 @@ impl Card {
             self.write_back(l.at, l.len);
             if l.checked == self.round && matches!(l.from, From::Memory(_)) { continue; }
             l.checked = self.round;
-            let (newest, now) = changes(l.at, l.len, false);
+            let (newest, now) = Card::look(&mut self.swept, self.round, l.at, l.len);
             if matches!(l.from, From::Memory(seen) if newest <= seen) { continue; }
             if !mem::readable(l.at, l.len) { continue; }
             let b = if img.dfmt >= 35 { 4 } else { 1 };
@@ -606,6 +613,7 @@ impl Card {
             if crate::gpu::tracing() { crate::log!("frame trace:   send texture {:#x} {}x{} format {}/{} layout {} level {level}, before {:?} newest {newest}", l.at, l.w, l.h, img.dfmt, img.nfmt, img.tiling, match l.from { From::Nowhere => 0, From::Memory(s) => s as i64, From::Picture(_) => -1 }); }
             l.from = From::Memory(now);
         }
+        if t.levels.iter().all(|l| matches!(l.from, From::Memory(_)) && l.checked == self.round) { t.sure = (self.round, self.newer); }
         let v = t.view;
         self.textures.insert(key, t);
         Ok(v)
@@ -621,7 +629,20 @@ impl Card {
         self.samplers.insert(*raw, o);
         o
     }
-    unsafe fn buffer(&mut self, at: u64, n: u64) -> Result<(P, u32), String> {
+    fn look(swept: &mut HashMap<u64, (u64, bool)>, round: u64, at: u64, len: u64) -> (u32, u32) {
+        if len == 0 || len > 1 << 24 { return changes(at, len, false); }
+        let c = clock(7);
+        let mut all = true;
+        for block in at >> 22..=(at + len - 1) >> 22 {
+            let s = swept.entry(block).or_insert((0, false));
+            if s.0 != round { *s = (round, mem::sweep(block << 22, 1 << 22)); SWEEPS.fetch_add(1, Relaxed); }
+            all &= s.1;
+        }
+        if all { return mem::newest(at, len); }
+        drop(c);
+        changes(at, len, false)
+    }
+    unsafe fn buffer(&mut self, at: u64, n: u64) -> Result<(P, u32, P), String> {
         let _c = clock(2);
         if at % 4 != 0 || n == 0 { return Err(format!("buffer {at:#x} of {n} bytes")); }
         let mut found = self.buffers.range(..=at).rev().take(8).find(|(s, b)| at < *s + b.len && (at + n <= *s + b.len || b.cut)).map(|(s, b)| (*s, b.len, b.checked));
@@ -644,7 +665,7 @@ impl Card {
                 let len = e - s;
                 let (mut res, mut view) = (null_mut(), null_mut());
                 let size = len.next_multiple_of(4) as u32;
-                com!(self.dev, 3, &BufDesc { size, usage: 0, bind: 8, cpu: 0, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut res => *mut P);
+                com!(self.dev, 3, &BufDesc { size, usage: 0, bind: 8 | 2, cpu: 0, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut res => *mut P);
                 if res.is_null() { return Err("no buffer".into()); }
                 com!(self.dev, 7, res => P, &ViewDesc { format: 42, kind: 1, a: 0, b: size / 4, c: 0, d: 0 } => *const ViewDesc, &mut view => *mut P);
                 let inside: Vec<u64> = self.buffers.range(s..e).filter(|(k, b)| **k + b.len <= e).map(|(k, _)| *k).collect();
@@ -660,7 +681,7 @@ impl Card {
         b.used = round;
         if b.checked != round {
             b.checked = round;
-            let (newest, now) = changes(start, len, false);
+            let (newest, now) = Card::look(&mut self.swept, round, start, len);
             if b.seen == 0 {
                 let mut v = vec![0u8; len.next_multiple_of(4) as usize];
                 if !mem::copy_out(start, v.as_mut_ptr(), len as usize) { return Err(format!("buffer region {start:#x} went away")); }
@@ -680,7 +701,7 @@ impl Card {
                 b.seen = now;
             }
         }
-        Ok((b.view, (at - start) as u32))
+        Ok((b.view, (at - start) as u32, b.res))
     }
     unsafe fn blend(&mut self, key: [u32; 8]) -> P {
         if let Some(b) = self.blends.get(&key) { return *b; }
@@ -806,9 +827,8 @@ impl Card {
             key[i * 2 + 1] = if written { mask } else { 0 };
             outs.push(Out { m, form, order: t.order, written, storage, view });
         }
-        let any: Vec<String> = outs.iter().filter(|o| o.written).map(|o| format!("w{}", o.m)).collect();
-        let any = if d.targets.is_empty() { (0..8).filter(|m| shader.exports >> m & 1 == 1).map(|m| format!("w{m}")).collect() } else { any };
-        if any.is_empty() { return Ok(()); }
+        let any = if d.targets.is_empty() { shader.exports as u32 & 255 } else { outs.iter().filter(|o| o.written).fold(0, |v, o| v | 1 << o.m) };
+        if any == 0 { return Ok(()); }
 
         let k = { let _c = clock(0); WAVE.with(|w| shader.constants(&mut w.borrow_mut(), &d.user))? };
         let (head, mut views, samp, words) = self.resources(&shader, &k, format_args!("ps {ps:#x}"))?;
@@ -845,7 +865,7 @@ impl Card {
             if !e.is_empty() && d.ena >> bit & 1 == 1 && r <= shader.highest { let _ = writeln!(init, "v{r} = {e};"); }
             r += match bit { 0..=2 | 4..=6 => 2, 3 => 3, _ => 1 };
         }
-        let mut tail = format!("body();\nif (!({})) discard;\nO o; float4 c;\n", any.join(" || "));
+        let mut tail = format!("body();\nif (!({})) discard;\nO o; float4 c;\n", (0..8).filter(|m| any >> m & 1 == 1).map(|m| format!("w{m}")).collect::<Vec<_>>().join(" || "));
         for (i, Out { m, form, order: q, written, .. }) in outs.iter().enumerate() {
             let e = if !written { "0".into() } else { match form { 4 => format!("f16tof32(x{m})"), 5 => format!("x{m} / 65535.0"), 6 => format!("max((float4)((int4)(x{m} << 16) >> 16) / 32767.0, -1.0)"), _ => format!("asfloat(x{m})") } };
             let _ = writeln!(tail, "c = {e}; o.c{i} = float4(c[{}], c[{}], c[{}], c[{}]);", q[0], q[1], q[2], q[3]);
@@ -875,7 +895,7 @@ impl Card {
         if let Some(hw) = hw {
             let geo = { let _c = clock(5); self.geometry(d, hw, &attrs)? };
             let _c = clock(8);
-            self.fill(self.constants, |p| std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len()));
+            let constants = self.constants(0, &words)?;
             let targets = d.targets.iter().zip(&outs).map(|(t, o)| self.target(t, o.storage, o.view)).collect::<Result<Vec<_>, _>>()?;
             let blend = self.blend(key);
             let (dsv, dstate) = match &d.depth {
@@ -884,20 +904,30 @@ impl Card {
             };
             let raster = self.raster_state(hw.cull, hw.ccw, hw.depth_clip);
             let c = self.ctx;
-            com!(@ (), c, 33, targets.len() as u32 => u32, targets.as_ptr() => *const P, dsv => P);
-            com!(@ (), c, 36, dstate.0 => P, dstate.1 => u32);
-            com!(@ (), c, 35, blend => P, factor.as_ptr() => *const f32, !0 => u32);
-            com!(@ (), c, 43, raster => P);
-            com!(@ (), c, 44, 1 => u32, [0.0, 0.0, w, h, 0.0, 1.0f32].as_ptr() => *const f32);
-            com!(@ (), c, 45, 1 => u32, d.clip.as_ptr() => *const i32);
-            com!(@ (), c, 9, pixel => P, null_mut() => P, 0 => u32);
-            com!(@ (), c, 16, 0 => u32, 1 => u32, &self.constants => *const P);
-            com!(@ (), c, 8, 0 => u32, views.len() as u32 => u32, views.as_ptr() => *const P);
-            if !samp.is_empty() { com!(@ (), c, 10, 0 => u32, samp.len() as u32 => u32, samp.as_ptr() => *const P); }
             self.spared(views.iter().chain(&geo.views).chain(&targets));
-            self.issue(hw, geo);
+            let mut b = self.bound.take().unwrap_or_default();
+            let set = !std::mem::replace(&mut b.on, true);
+            if set || b.targets != targets || b.dsv != dsv {
+                com!(@ (), c, 33, targets.len() as u32 => u32, targets.as_ptr() => *const P, dsv => P);
+                (b.targets, b.dsv) = (targets, dsv);
+                for s in &mut b.stages { s.views = None; }
+            }
+            if set || b.depth != dstate { com!(@ (), c, 36, dstate.0 => P, dstate.1 => u32); b.depth = dstate; }
+            let factor = factor.map(f32::to_bits);
+            if set || b.blend != (blend, factor) { com!(@ (), c, 35, blend => P, factor.as_ptr() as *const f32 => *const f32, !0 => u32); b.blend = (blend, factor); }
+            if set || b.raster != raster { com!(@ (), c, 43, raster => P); b.raster = raster; }
+            if set || b.size != (w, h) { com!(@ (), c, 44, 1 => u32, [0.0, 0.0, w, h, 0.0, 1.0f32].as_ptr() => *const f32); b.size = (w, h); }
+            if set || b.clip != d.clip { com!(@ (), c, 45, 1 => u32, d.clip.as_ptr() => *const i32); b.clip = d.clip; }
+            let s = &mut b.stages[0];
+            if set || s.program != pixel { com!(@ (), c, 9, pixel => P, null_mut() => P, 0 => u32); s.program = pixel; }
+            if set || s.constants != constants { com!(@ (), c, 16, 0 => u32, 1 => u32, &constants => *const P); s.constants = constants; }
+            if s.views.as_ref() != Some(&views) { com!(@ (), c, 8, 0 => u32, views.len() as u32 => u32, views.as_ptr() => *const P); s.views = Some(views); }
+            if s.samp != samp { if !samp.is_empty() { com!(@ (), c, 10, 0 => u32, samp.len() as u32 => u32, samp.as_ptr() => *const P); } s.samp = samp; }
+            self.issue(hw, geo, &mut b, set);
+            self.bound = Some(b);
             return Ok(());
         }
+        self.unbind();
         let vs = self.vertex_program(na)?;
         let (vbuf, vview) = self.vertex_buffer(d.tris.len() * (4 + 3 * na) * 4)?;
         self.fill(vbuf, |p| {
@@ -922,7 +952,7 @@ impl Card {
                 }
             }
         });
-        self.fill(self.constants, |p| std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len()));
+        let constants = self.constants(0, &words)?;
         let targets = d.targets.iter().zip(&outs).map(|(t, o)| self.target(t, o.storage, o.view)).collect::<Result<Vec<_>, _>>()?;
         let blend = self.blend(key);
         let (dsv, dstate) = match &d.depth {
@@ -942,7 +972,7 @@ impl Card {
         com!(@ (), c, 23, null_mut() => P, null_mut() => P, 0 => u32);
         com!(@ (), c, 25, 0 => u32, 1 => u32, &vview => *const P);
         com!(@ (), c, 9, pixel => P, null_mut() => P, 0 => u32);
-        com!(@ (), c, 16, 0 => u32, 1 => u32, &self.constants => *const P);
+        com!(@ (), c, 16, 0 => u32, 1 => u32, &constants => *const P);
         self.spared(views.iter().chain(&targets));
         views.push(vview);
         com!(@ (), c, 8, 0 => u32, views.len() as u32 => u32, views.as_ptr() => *const P);
@@ -951,6 +981,7 @@ impl Card {
         Ok(())
     }
     unsafe fn compute(&mut self, w: &Work, any: bool) -> Result<bool, String> {
+        self.unbind();
         for o in std::mem::take(&mut self.dead) { drop_com(o); }
         let id = (Arc::as_ptr(w.program) as usize, w.user.len());
         if !self.cshaders.contains_key(&id) {
@@ -1025,7 +1056,7 @@ impl Card {
             self.cpipes.insert(name.clone(), made.ok());
         }
         let program = self.cpipes[&name].ok_or("it did not compile")?;
-        self.fill(self.constants, |p| std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len()));
+        let constants = self.constants(0, &words)?;
         let mut out = vec![];
         for ((t, storage, view), deep) in wrote.iter().zip(&depth) {
             if let Some((_, s)) = deep { com!(@ (), self.ctx, 51, s[1] => P, [MARK; 4].as_ptr() => *const u32); out.push(s[1]); continue; }
@@ -1036,7 +1067,7 @@ impl Card {
         if out.len() > none.len() { return Err("it writes too many pictures".into()); }
         com!(@ (), c, 33, 0 => u32, null() => *const P, null_mut() => P);
         com!(@ (), c, 69, program => P, null_mut() => P, 0 => u32);
-        com!(@ (), c, 71, 0 => u32, 1 => u32, &self.constants => *const P);
+        com!(@ (), c, 71, 0 => u32, 1 => u32, &constants => *const P);
         if !views.is_empty() { com!(@ (), c, 67, 0 => u32, views.len() as u32 => u32, views.as_ptr() => *const P); }
         if !samp.is_empty() { com!(@ (), c, 70, 0 => u32, samp.len() as u32 => u32, samp.as_ptr() => *const P); }
         com!(@ (), c, 68, 0 => u32, out.len() as u32 => u32, out.as_ptr() => *const P, null() => *const u32);
@@ -1063,6 +1094,7 @@ impl Card {
         Ok([tex, write, read])
     }
     unsafe fn put_depth(&mut self, at: u64, s: &[P; 3]) -> Result<(), String> {
+        self.unbind();
         if self.to_depth.is_null() {
             let text = format!("Texture2D<uint> t : register(t0); float main(float4 p : SV_Position) : SV_Depth {{ uint2 n; t.GetDimensions(n.x, n.y); uint v = t.Load(int3(p.xy, 0)); if (v == {MARK}u || any((uint2)p.xy >= n)) discard; return asfloat(v); }}");
             let code = compile(&text, b"ps_5_0\0")?;
@@ -1141,7 +1173,7 @@ impl Card {
             let v = b.map(at);
             let (stride, records) = ((v[1] >> 16 & 0x3fff) as u64, v[2] as u64);
             let total = if stride == 0 { records } else { records * stride };
-            let (view, off) = self.buffer(v[0] as u64 | (v[1] as u64 & 0xfff) << 32, total)?;
+            let (view, off, _) = self.buffer(v[0] as u64 | (v[1] as u64 & 0xfff) << 32, total)?;
             views.push(view);
             offsets.push(off);
             words.extend([stride as u32, records as u32, total as u32, v[3]]);
@@ -1206,40 +1238,80 @@ impl Card {
         (vs, gs)
         };
         let index = match hw.indices {
+            _ if hw.index.is_some() => {
+                let (at, wide) = hw.index.unwrap();
+                let size = if wide { 4 } else { 2 };
+                if at % size != 0 { return Err("index place".into()); }
+                let (_, off, res) = self.buffer(at & !3, hw.count as u64 * size + at % 4)?;
+                (res, if wide { 42 } else { 57 }, off + (at % 4) as u32)
+            }
             Some(ix) => {
                 if ix.is_empty() || ix.len() > 1 << 24 { return Err("index count".into()); }
                 let b = self.index_buffer(ix.len())?;
                 self.fill(b, |p| std::ptr::copy_nonoverlapping(ix.as_ptr(), p as *mut u32, ix.len()));
-                b
+                (b, 42, 0)
             }
-            None => null_mut(),
+            None if hw.quads => (self.quad_buffer(hw.count)?, 42, 0),
+            None => (null_mut(), 0, 0),
         };
         let (w, h) = extent(d);
         let [sx, ox, sy, oy, sz, oz] = hw.place;
         let place: [u32; 12] = [(2.0 * sx / w).to_bits(), (2.0 * ox / w - 1.0).to_bits(), (-2.0 * sy / h).to_bits(), (1.0 - 2.0 * oy / h).to_bits(), sz.to_bits(), oz.to_bits(), 0, 0, hw.offset, 0, 0, 0];
-        self.fill(self.vplace, |p| std::ptr::copy_nonoverlapping(place.as_ptr(), p as *mut u32, place.len()));
-        self.fill(self.vconstants, |p| std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len()));
-        Ok(Geo { vs, gs, views, samp, index })
+        let constants = [self.constants(1, &words)?, self.constants(2, &place)?];
+        Ok(Geo { vs, gs, views, samp, index, constants })
     }
     fn spared<'a>(&self, mut used: impl Iterator<Item = &'a P>) {
         if !self.dead.is_empty() && used.any(|v| !v.is_null() && self.dead.contains(v)) { gcn::note("a draw uses a surface replaced while it was prepared; it was kept until the draw ended".into()); }
     }
-    unsafe fn issue(&mut self, hw: &Hw, g: Geo) {
+    unsafe fn issue(&mut self, hw: &Hw, g: Geo, b: &mut Bound, set: bool) {
         let c = self.ctx;
-        com!(@ (), c, 11, g.vs => P, null_mut() => P, 0 => u32);
-        com!(@ (), c, 7, 0 => u32, 2 => u32, [self.vconstants, self.vplace].as_ptr() => *const P);
-        if !g.views.is_empty() { com!(@ (), c, 25, 0 => u32, g.views.len() as u32 => u32, g.views.as_ptr() => *const P); }
-        if !g.samp.is_empty() { com!(@ (), c, 26, 0 => u32, g.samp.len() as u32 => u32, g.samp.as_ptr() => *const P); }
-        com!(@ (), c, 23, g.gs => P, null_mut() => P, 0 => u32);
-        com!(@ (), c, 24, if hw.prim == 6 { 5 } else { 4 } => u32);
+        let s = &mut b.stages[1];
+        if set || s.program != g.vs { com!(@ (), c, 11, g.vs => P, null_mut() => P, 0 => u32); s.program = g.vs; }
+        if set || [s.constants, b.place] != g.constants { com!(@ (), c, 7, 0 => u32, 2 => u32, g.constants.as_ptr() => *const P); [s.constants, b.place] = g.constants; }
+        if s.views.as_ref() != Some(&g.views) { if !g.views.is_empty() { com!(@ (), c, 25, 0 => u32, g.views.len() as u32 => u32, g.views.as_ptr() => *const P); } s.views = Some(g.views); }
+        if s.samp != g.samp { if !g.samp.is_empty() { com!(@ (), c, 26, 0 => u32, g.samp.len() as u32 => u32, g.samp.as_ptr() => *const P); } s.samp = g.samp; }
+        if set || b.gs != g.gs { com!(@ (), c, 23, g.gs => P, null_mut() => P, 0 => u32); b.gs = g.gs; }
+        if set || b.strip != (hw.prim == 6) { com!(@ (), c, 24, if hw.prim == 6 { 5 } else { 4 } => u32); b.strip = hw.prim == 6; }
         let n = hw.indices.map_or(hw.count, |ix| ix.len() as u32);
-        if g.index.is_null() {
+        if g.index.0.is_null() {
             com!(@ (), c, 21, n => u32, hw.instances.max(1) => u32, 0 => u32, 0 => u32);
         } else {
-            com!(@ (), c, 19, g.index => P, 42 => u32, 0 => u32);
+            if set || b.index != g.index { com!(@ (), c, 19, g.index.0 => P, g.index.1 => u32, g.index.2 => u32); b.index = g.index; }
             com!(@ (), c, 20, n => u32, hw.instances.max(1) => u32, 0 => u32, 0 => i32, 0 => u32);
         }
-        com!(@ (), c, 23, null_mut() => P, null_mut() => P, 0 => u32);
+    }
+    unsafe fn unbind(&mut self) {
+        if self.bound.take().is_some() { com!(@ (), self.ctx, 23, null_mut() => P, null_mut() => P, 0 => u32); }
+    }
+    unsafe fn constants(&mut self, stage: u32, words: &[u32]) -> Result<P, String> {
+        let size = ((words.len() * 4) as u32).next_power_of_two().clamp(256, 65536);
+        if !self.words.contains_key(&(stage, size)) {
+            let mut b = null_mut();
+            com!(self.dev, 3, &BufDesc { size, usage: 2, bind: 4, cpu: 0x10000, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut b => *mut P);
+            if b.is_null() { return Err("no constant buffer".into()); }
+            self.words.insert((stage, size), (b, vec![]));
+        }
+        let (b, held) = &self.words[&(stage, size)];
+        let b = *b;
+        if held != words {
+            self.fill(b, |p| std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len()));
+            let held = &mut self.words.get_mut(&(stage, size)).unwrap().1;
+            held.clear();
+            held.extend(words);
+        }
+        Ok(b)
+    }
+    unsafe fn quad_buffer(&mut self, n: u32) -> Result<P, String> {
+        if self.quads.1 >= n { return Ok(self.quads.0); }
+        let quads = (n / 6).next_power_of_two().max(1 << 14);
+        let list: Vec<u32> = (0..quads).flat_map(|i| [0, 1, 2, 0, 2, 3].map(|k| i * 4 + k)).collect();
+        let mut b = null_mut();
+        com!(self.dev, 3, &BufDesc { size: (list.len() * 4) as u32, usage: 2, bind: 2, cpu: 0x10000, misc: 0, stride: 0 } => *const BufDesc, null() => *const u8, &mut b => *mut P);
+        if b.is_null() { return Err("no index buffer".into()); }
+        self.fill(b, |p| std::ptr::copy_nonoverlapping(list.as_ptr(), p as *mut u32, list.len()));
+        if !self.quads.0.is_null() { self.dead.push(self.quads.0); }
+        self.quads = (b, list.len() as u32);
+        Ok(b)
     }
     unsafe fn index_buffer(&mut self, n: usize) -> Result<P, String> {
         let size = ((n * 4) as u32).next_power_of_two().max(1 << 12);
@@ -1321,6 +1393,7 @@ V main(uint i : SV_VertexID) {{ V o; uint c = i % 3; o.pos = b[i / 3 * {} + c]; 
         self.show_image(Image { base: at, dfmt: 10, nfmt: 0, w: 1920, h: 1080, pitch: 1920, depth: 1, tiling: 8, kind: 9, sel: 0xfac, ..Default::default() });
     }
     unsafe fn show_image(&mut self, mut img: Image) {
+        self.unbind();
         if let Some(r) = self.targets.get(&img.base) { img.tiling = r.tiling; }
         let mut r = [0i32; 4];
         let into_shared = !self.shared.is_null();
@@ -1381,7 +1454,11 @@ V main(uint i : SV_VertexID) {{ V o; uint c = i % 3; o.pos = b[i / 3 * {} + c]; 
 
 #[derive(Clone)]
 struct Head { id: u32, text: Arc<str> }
-struct Geo { vs: P, gs: P, views: Vec<P>, samp: Vec<P>, index: P }
+struct Geo { vs: P, gs: P, views: Vec<P>, samp: Vec<P>, index: (P, u32, u32), constants: [P; 2] }
+#[derive(Default)]
+struct Bound { on: bool, targets: Vec<P>, dsv: P, depth: (P, u32), blend: (P, [u32; 4]), raster: P, size: (f32, f32), clip: [i32; 4], stages: [Stage; 2], place: P, gs: P, strip: bool, index: (P, u32, u32) }
+#[derive(Default)]
+struct Stage { program: P, constants: P, views: Option<Vec<P>>, samp: Vec<P> }
 fn small_float(v: u32, m: u32) -> f32 {
     let (e, f) = (v >> m & 31, (v & ((1 << m) - 1)) as f32 / (1 << m) as f32);
     match e { 0 => f * 2f32.powi(-14), 31 if f == 0.0 => f32::INFINITY, 31 => f32::NAN, _ => (1.0 + f) * 2f32.powi(e as i32 - 15) }

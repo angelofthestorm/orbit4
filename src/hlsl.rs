@@ -755,8 +755,8 @@ impl Shader {
         w.scc = false;
         let mut k = vec![0u32; self.slots];
         for &(r, s) in &self.start { k[s as usize] = w.s[r]; }
-        let (mut live, mut came) = (true, std::collections::HashMap::<u32, u32>::new());
-        let mut regs = std::collections::HashMap::<u32, ([u32; 130], bool)>::new();
+        let (mut live, mut came) = (true, super::Quick::<u32, u32>::default());
+        let mut regs = super::Quick::<u32, ([u32; 130], bool)>::default();
         let read = |k: &[u32], c: &Option<u16>| c.map_or(0, |s| k[s as usize]);
         for step in &self.steps {
             let (n, base, save) = match step {

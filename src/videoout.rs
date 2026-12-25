@@ -327,6 +327,7 @@ fn watch() {
 static PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn gpu_thread() {
+    crate::heap::keep();
     gpu::MAY_WAIT.with(|w| w.set(true));
     loop {
         let j = { let mut q = JOBS.lock().unwrap(); loop { if let Some(j) = q.pop_front() { break j; } q = JOB_READY.wait(q).unwrap(); } };

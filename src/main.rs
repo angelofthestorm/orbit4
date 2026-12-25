@@ -27,6 +27,7 @@ mod raster;
 mod sync;
 mod texture;
 mod gpu;
+mod heap;
 mod threads;
 mod win;
 mod signal;
@@ -35,6 +36,8 @@ mod videoout;
 mod savedata;
 mod window;
 mod shell;
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
 use std::path::PathBuf;
 
 #[macro_export]
