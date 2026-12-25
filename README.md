@@ -69,8 +69,8 @@ The [Releases page](https://github.com/angelofthestorm/orbit4/releases) has two 
 
 | File | What it is |
 |---|---|
-| `Orbit4-0.2.11-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
-| `Orbit4-0.2.11-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
+| `Orbit4-0.2.12-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
+| `Orbit4-0.2.12-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
 
 Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data.
 
@@ -167,6 +167,7 @@ When a game asks for text, the PS4's own on-screen keyboard opens, also in games
 | `is still encrypted or from an unsupported firmware version` | Dump the firmware again with decryption turned on. 12.02 and 14.02 have been tested |
 | "This firmware cannot be used: ... is still encrypted" | Dump the firmware again with decryption turned on |
 | "... of the ... programs in this update are still encrypted" | Only the outside of the update files was decrypted. Use a decrypted dump from your console |
+| The menu stays on the PlayStation logo at 0 fps, and the log says `redirected ... by homebrew` | The dump was changed by a plugin running on the console. Orbit4 repairs the one known case (0.2.12 and later). For any other, restart the console without plugins and dump the firmware again |
 | Nothing responds to the keyboard | Click the emulator's window, then press **P** |
 | Pictures look wrong | Try **Settings > Renderer > Software**. It is much slower |
 | A game is missing from the home screen | Use **Settings > Home screen > Update list** |
@@ -200,7 +201,7 @@ The last command creates the installer and the portable zip in `release`. Run it
 Each release lists the SHA-256 of both files. To compare yours:
 
 ```powershell
-Get-FileHash Orbit4-0.2.11-windows-x64-portable.zip
+Get-FileHash Orbit4-0.2.12-windows-x64-portable.zip
 ```
 
 You can also read the code in the portable copy's `source` folder and build it yourself with `cargo build --release`. Your programs will not be identical to the released ones, because each build records its time, an ID and folder paths.

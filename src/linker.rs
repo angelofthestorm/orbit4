@@ -174,6 +174,7 @@ fn load_bytes(w: &mut World, b: &[u8], guest: &str) -> Result<(), String> {
     if let (Some(dy), Some(da)) = (ph.iter().find(|p| p.t == 2), ph.iter().find(|p| p.t == 0x6100_0000)) {
         read_dynamic(&mut m, b, dy, da)?;
     }
+    unhook(&mut m);
     patch(&mut m)?;
     hook(&mut m)?;
     unsafe { cpu::plant(&m.name, m.text.0, m.text.1); cpu::plant_at(&m.name, m.base); }
@@ -292,6 +293,32 @@ fn patch(m: &mut Module) -> Result<(), String> {
         i += 1;
     }
     Ok(())
+}
+
+const STARTS: [(&str, &str, [u8; 12], &[u8]); 1] = [
+    ("libSceSystemService", "sceAppMessagingTryReceiveMsg", [0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0x4c], &[0x8b, 0x35]),
+];
+fn redirected(c: &[u8], base: u64, end: u64) -> Option<u64> {
+    if c.len() < 12 || c[..2] != [0x48, 0xb8] || c[10..12] != [0xff, 0xe0] { return None; }
+    let to = u64::from_le_bytes(c[2..10].try_into().ok()?);
+    (to < base || to >= end).then_some(to)
+}
+fn unhook(m: &mut Module) {
+    let (text, end) = (m.text.0, m.text.0 + m.text.1);
+    let mut seen = HashSet::new();
+    for ((id, _), (at, kind)) in &m.exports {
+        if *kind != 2 || *at < text || *at + 16 > end || !seen.insert(*at) { continue; }
+        let c = unsafe { std::slice::from_raw_parts(*at as *const u8, 16) };
+        let Some(to) = redirected(c, m.base, m.base + m.size) else { continue };
+        let known = STARTS.iter().find(|s| s.0 == stem(&m.name) && nid::nid(s.1) == *id && c[12..].starts_with(s.3));
+        match known {
+            Some(s) => {
+                unsafe { put(*at, &s.2); }
+                crate::log!("{}: {} was redirected to {to:#x} by homebrew on the console this firmware was dumped from; repaired", m.name, s.1);
+            }
+            None => crate::log!("{}: function {id} is redirected to {to:#x} by homebrew on the console this firmware was dumped from, and cannot be repaired; restart the console without plugins and dump the firmware again", m.name),
+        }
+    }
 }
 
 pub const UNRESOLVED: u32 = 0x4000_0000;
@@ -422,5 +449,18 @@ pub fn summary() {
         for m in w.mods.iter().filter(|m| v.split(',').any(|n| n == m.name)) {
             for ((n, l), (a, _)) in &m.exports { crate::log!("   export {} {n} {l} +{:#x}", m.name, a - m.base); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn redirections() {
+        let mut c = vec![0x48, 0xb8];
+        c.extend_from_slice(&0x7000_0172_f200u64.to_le_bytes());
+        c.extend_from_slice(&[0xff, 0xe0, 0x8b, 0x35]);
+        assert_eq!(redirected(&c, 0x9_0000_0000, 0x9_0010_0000), Some(0x7000_0172_f200));
+        assert_eq!(redirected(&c, 0x7000_0000_0000, 0x7000_1000_0000), None);
+        assert_eq!(redirected(&STARTS[0].2, 0, 1), None);
     }
 }
