@@ -68,8 +68,8 @@ The [Releases page](https://github.com/angelofthestorm/orbit4/releases) has two 
 
 | File | What it is |
 |---|---|
-| `Orbit4-0.2.7-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
-| `Orbit4-0.2.7-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
+| `Orbit4-0.2.8-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
+| `Orbit4-0.2.8-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
 
 Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data.
 
@@ -140,6 +140,8 @@ Xbox and PlayStation controllers work when plugged in. With the emulator's windo
 
 The full list is on Orbit4's **Controls** page.
 
+When a game asks for text, the PS4's own on-screen keyboard opens, also in games started straight from Orbit4. There it is ready about 15 seconds after the game starts and needs about 1 GB of memory; until then, or with less than 5 GB of memory free, a plain text box opens instead.
+
 ### If the menu does not start
 
 | Problem | What to do |
@@ -181,7 +183,7 @@ The last command creates the installer and the portable zip in `release`. Run it
 Each release lists the SHA-256 of both files. To compare yours:
 
 ```powershell
-Get-FileHash Orbit4-0.2.7-windows-x64-portable.zip
+Get-FileHash Orbit4-0.2.8-windows-x64-portable.zip
 ```
 
 You can also read the code in the portable copy's `source` folder and build it yourself with `cargo build --release`. Your programs will not be identical to the released ones, because each build records its time, an ID and folder paths.

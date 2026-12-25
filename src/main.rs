@@ -8,10 +8,12 @@ mod pkg_names;
 mod atrac9;
 mod compositor;
 mod cpu;
+mod entry;
 mod fs;
 mod gcn;
 mod ipmi;
 mod kernel;
+mod keyhost;
 mod linker;
 mod local;
 mod managed;
@@ -92,6 +94,7 @@ fn run() -> Result<(), String> {
     local::init();
     if a.iter().any(|x| x == "--from-menu") { shell::start_game_side(); }
     if shell::helper().is_some() { shell::start_helper_side(); }
+    if keyhost::serving().is_some() { keyhost::serve(); }
     if a.iter().any(|x| x == "--factory-reset") { factory_reset()?; }
     if let Some(i) = a.iter().position(|x| x == "--install") {
         prepare_storage(&firmware())?;
@@ -194,6 +197,7 @@ fn run() -> Result<(), String> {
     let rested = game.is_none() && shell::helper().is_none() && shell::after_rest();
     if rested || !a.iter().any(|x| x == "--quick") && game.is_none() && shell::helper().is_none() { splash::start(); }
     shell::running();
+    if let Some(t) = &game { keyhost::game(&dump, t); }
     log!("starting {prog}: libkernel {} then {}", linker::describe(start), linker::describe(entry));
     let h = cpu::spawn(cpu::Start { entry: start, rdi: top, rsi: 0, sp: top - 8, fs: 0, tid: kernel::MAIN_TID });
     let secs = a.iter().position(|x| x == "--seconds").and_then(|i| a.get(i + 1)).and_then(|s| s.parse::<u32>().ok());

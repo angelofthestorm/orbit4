@@ -179,6 +179,7 @@ unsafe fn dispatch(f: &mut Frame) {
     if n & crate::videoout::HOOK != 0 {
         DOING.lock().unwrap().insert(tid, ([n as u64, f.rdi, f.rsi, f.rdx, f.caller()], true, f.rbp));
         f.rax = crate::videoout::call(n & 0xffff, f);
+        if let Some((sp, a, b)) = crate::entry::detour() { (f.rsp, f.rdi, f.rsi) = (sp, a, b); }
         if let Some(d) = DOING.lock().unwrap().get_mut(&tid) { d.1 = false; }
         return;
     }

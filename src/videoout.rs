@@ -1,5 +1,5 @@
 use crate::cpu::Frame;
-use crate::{gpu, kernel, log, mem, savedata};
+use crate::{entry, gpu, kernel, log, mem, savedata};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -80,6 +80,16 @@ pub static FUNCS: &[(&str, &str, Fun)] = &[
     ("libSceAppContent", "sceAppContentTemporaryDataMount2", savedata::temporary_mount),
     ("libSceAppContent", "sceAppContentTemporaryDataUnmount", zero),
     ("libSceSystemService", "sceSystemServiceParamGetInt", system_param),
+    ("libSceImeDialog", "sceImeDialogInit", entry::dialog_init),
+    ("libSceImeDialog", "sceImeDialogGetStatus", entry::dialog_status),
+    ("libSceImeDialog", "sceImeDialogGetResult", entry::dialog_result),
+    ("libSceImeDialog", "sceImeDialogAbort", entry::dialog_abort),
+    ("libSceImeDialog", "sceImeDialogTerm", entry::dialog_term),
+    ("libSceIme", "sceImeOpen", entry::ime_open),
+    ("libSceIme", "sceImeClose", entry::ime_close),
+    ("libSceIme", "sceImeUpdate", entry::ime_update),
+    ("libSceIme", "sceImeSetText", entry::ime_set_text),
+    ("libSceIme", "sceImeSetCaret", entry::ime_set_caret),
 ];
 
 pub unsafe fn call(i: u32, f: &Frame) -> u64 {

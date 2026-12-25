@@ -50,6 +50,7 @@ fn forward(always: bool) {
     static LAST: Mutex<(u32, [u8; 4], [u8; 2])> = Mutex::new((0, [128; 4], [0; 2]));
     if crate::shell::GAME.load(Relaxed) { return; }
     let mut s = now();
+    if crate::keyhost::open() { crate::keyhost::pad(s.buttons, s.sticks, s.triggers); return; }
     if s.buttons & crate::offer::BUTTON != 0 && crate::offer::shown() { crate::offer::accept(); s.buttons &= !crate::offer::BUTTON; }
     let k = (s.buttons, s.sticks, s.triggers);
     let mut l = LAST.lock().unwrap();
@@ -111,6 +112,8 @@ fn act(what: &str, name: &str) {
     if let Some(t) = what.strip_prefix("app=") { crate::shell::launch(t); return; }
     if let Some(u) = what.strip_prefix("uri=") { crate::shell::open_uri(u); return; }
     if what == "scan" { crate::mem::scan(); return; }
+    if let Some(t) = what.strip_prefix("type=") { crate::entry::typed(Some(&t.replace('_', " "))); return; }
+    if what == "type-cancel" { crate::entry::typed(None); return; }
     if what == "shot" { crate::window::save(&crate::shell::file(&format!("shot-{name}.bmp"))); return; }
     let (what, held) = match what.strip_prefix("hold-") { Some(w) => (w, 1500), None => (what, 120) };
     let (what, held) = match what.split_once('=') { Some((w, t)) => (w, t.parse().unwrap_or(held)), None => (what, held) };
@@ -182,7 +185,7 @@ pub unsafe fn ioctl(cmd: u32, p: u64) -> Option<u64> {
             give(field(4), &0u32.to_le_bytes());
             let on = CONNECTED.load(Relaxed);
             give(field(3), &(on as u32).to_le_bytes());
-            let mut s = if on && crate::shell::in_front() { now() } else { REST };
+            let mut s = if on && crate::shell::in_front() && !crate::entry::open() && !crate::keyhost::open() { let mut s = now(); s.buttons = crate::entry::filter(s.buttons); s } else { REST };
             if let (true, Some(b)) = (on, crate::shell::menu_buttons(now().buttons)) { s.buttons = b; }
             if WAKING.load(Relaxed) { s.buttons &= !PS; }
             let mut b = [0u8; 0xa8];
@@ -227,6 +230,7 @@ fn event(kind: u32) -> Vec<u8> {
 }
 pub fn assign(user: i32) { OWNER.store(user, Relaxed); CONNECTED.store(true, Relaxed); }
 fn wake() {
+    crate::entry::buttons(buttons_now());
     forward(false);
     let ps = SOURCES.lock().unwrap().iter().any(|s| s.buttons & PS != 0);
     if !ps { WAKING.store(false, Relaxed); return; }

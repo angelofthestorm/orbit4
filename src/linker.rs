@@ -299,7 +299,7 @@ fn hook(m: &mut Module) -> Result<(), String> {
     let gate = m.base + m.size;
     let lib = stem(&m.name);
     for (i, (l, name, _)) in crate::videoout::FUNCS.iter().enumerate() {
-        if *l != lib { continue; }
+        if *l != lib || l.starts_with("libSceIme") && !crate::entry::ours() { continue; }
         let Some(at) = m.export(&nid::nid(name)) else { continue };
         let mut c = vec![0xB8];
         c.extend_from_slice(&(crate::videoout::HOOK | i as u32).to_le_bytes());
@@ -310,7 +310,7 @@ fn hook(m: &mut Module) -> Result<(), String> {
         let stub = m.emit(&c)?;
         let mut j = vec![0xE9];
         j.extend_from_slice(&rel32(at + 5, stub));
-        unsafe { put(at, &j); }
+        unsafe { if l.starts_with("libSceIme") && at % 8 == 0 { crate::entry::hooked(at, &j); } else { put(at, &j); } }
     }
     Ok(())
 }

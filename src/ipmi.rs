@@ -91,7 +91,8 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
     if TRACE.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300)) {
         crate::log!("ipmi trace: op {op:#x} kid {kid:#x} from {from}: {}", bytes(params, size.min(64)).map(hex).unwrap_or_default());
     }
-    if crate::shell::GAME.load(std::sync::atomic::Ordering::Relaxed) && matches!(op, 0x400 | 0x320 | 0x241 | 0x243 | 0x490 | 0x491) {
+    if op == 0x400 && !crate::keyhost::serves() && crate::entry::ours() { REFUSED.lock().unwrap().insert(kid); }
+    if crate::keyhost::serves() && matches!(op, 0x400 | 0x320 | 0x241 | 0x243 | 0x490 | 0x491) {
         let service = STATE.lock().unwrap().clients.get(&kid).map(|c| c.service.clone()).unwrap_or_default();
         if REMOTE.contains(&service.as_str()) && !REFUSED.lock().unwrap().contains(&kid) {
             if once(format!("remote op {op:x}")) { crate::log!("ipmi: op {op:#x} on the menu's {service} ({kid:#x})"); }
@@ -101,6 +102,7 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
             let status = u32::from_str_radix(a.trim(), 16).unwrap_or(0x8002_0003);
             crate::log!("ipmi: the menu's {service} answered the connection of {kid:#x}: {status:#x}");
             if status == 0 {
+                crate::keyhost::connected(kid);
                 let st = word(params, 2);
                 if mem::readable(st, 4) { (st as *mut u32).write_unaligned(0); }
                 if mem::readable(result, 4) { *(result as *mut u32) = 0; }
@@ -364,13 +366,13 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
             g.clients.insert(id, Client { service: name, done: false, messages });
         }
         1 | 3 => {
-            if crate::shell::GAME.load(std::sync::atomic::Ordering::Relaxed)
+            if crate::keyhost::serves()
                 && g.clients.get(&kid).is_some_and(|c| REMOTE.contains(&c.service.as_str()))
                 && !REFUSED.lock().unwrap().contains(&kid)
             {
                 crate::log!("ipmi: the game closes its connection {kid:#x} to the menu");
                 let q = format!("d {kid:x}");
-                std::thread::spawn(move || { crate::shell::ask(&q); });
+                std::thread::spawn(move || { crate::shell::ask(&q); crate::keyhost::left(kid); });
             }
             if let Some(server) = g.clients.get(&kid).and_then(|c| local_server(&c.service)) {
                 let left = LOCAL.lock().unwrap().sessions.get(&kid).copied();
@@ -680,6 +682,7 @@ unsafe fn remote_call(op: u32, kid: u32, result: u64, params: u64, service: &str
             let status = w.first().and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(0x8002_0003);
             if once(format!("remote call {method}")) || status != 0 { crate::log!("ipmi: method {method:#x} of the menu's {service} answered {status:#x}"); }
             put_outputs(&unblobs(w.get(1).unwrap_or(&"-")), outs, outl);
+            crate::keyhost::called(kid, method, Some(status));
             if mem::readable(ret, 4) { (ret as *mut u32).write_unaligned(status); }
             set(0);
         }
@@ -687,6 +690,7 @@ unsafe fn remote_call(op: u32, kid: u32, result: u64, params: u64, service: &str
             let (method, n, inl, rid) = (word(params, 0) as u32, word(params, 2) as u32 as u64, word(params, 3), word(params, 4));
             let a = crate::shell::ask(&format!("a {kid:x} {method:x} {}", blobs(&ins(n, inl))));
             let request = u32::from_str_radix(a.trim(), 16).unwrap_or(0);
+            crate::keyhost::called(kid, method, None);
             if once(format!("remote start {method}")) { crate::log!("ipmi: starts method {method:#x} of the menu's {service}"); }
             if mem::readable(rid, 4) { (rid as *mut u32).write_unaligned(request); }
             set(0);
@@ -718,6 +722,11 @@ unsafe fn remote_call(op: u32, kid: u32, result: u64, params: u64, service: &str
     }
     Ok(0)
 }
+fn as_player(mut b: Vec<u8>) -> Vec<u8> {
+    let (first, player) = (crate::user::USER.to_le_bytes(), crate::shell::player().to_le_bytes());
+    for c in b.chunks_exact_mut(4) { if *c == first { c.copy_from_slice(&player); } }
+    b
+}
 pub fn serve_remote(q: &str) -> String {
     let w: Vec<&str> = q.split_whitespace().collect();
     let n = |i: usize| w.get(i).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(0);
@@ -733,7 +742,7 @@ pub fn serve_remote(q: &str) -> String {
             put(&mut c, 0, crate::shell::GAME_PID as u64, 4);
             put(&mut c, 8, 1, 4); put(&mut c, 0x10, 0x10000, 8); put(&mut c, 0x18, 0x10000, 8);
             put(&mut c, 0x20, 1, 4); put(&mut c, 0x28, 0x10000, 8); put(&mut c, 0x30, 0x10000, 8);
-            let extra = unblob(w.get(3).unwrap_or(&""));
+            let extra = as_player(unblob(w.get(3).unwrap_or(&"")));
             put(&mut c, 0x150, extra.len() as u64, 4);
             c.extend_from_slice(&extra);
             let status = post(server, 1, kid, c).wait().map_or(0x8002_0003, |a| a.0);
@@ -755,6 +764,7 @@ pub fn serve_remote(q: &str) -> String {
                     if method == 6 { DIALOGS.lock().unwrap().insert(kid); }
                     if once(format!("game call {method}")) { crate::log!("ipmi: the game calls method {method:#x} of {service}"); }
                     let (status, outs) = post(server, 0x41, kid, d).wait().unwrap_or((0x8002_0003, vec![]));
+                    if method == 2 { crate::shell::keyboard(if status == 1 { kid } else { 0 }); }
                     format!("{status:x} {}", blobs(&outs))
                 }
                 "a" => {
@@ -764,7 +774,7 @@ pub fn serve_remote(q: &str) -> String {
                     d.extend(session.to_le_bytes()); d.extend(method.to_le_bytes()); d.extend(request.to_le_bytes()); d.extend((ins.len() as u32).to_le_bytes());
                     for b in &ins { d.extend((b.len() as u32).to_le_bytes()); d.extend(b); }
                     RESULTS.lock().unwrap().insert((kid, request), None);
-                    if method == 4 { DIALOGS.lock().unwrap().insert(kid); }
+                    if method == 4 { DIALOGS.lock().unwrap().insert(kid); crate::shell::keyboard(kid); }
                     if once(format!("game start {method}")) { crate::log!("ipmi: the game starts method {method:#x} of {service}"); }
                     post(server, 0x43, kid, d);
                     format!("{request:x}")
@@ -784,6 +794,7 @@ pub fn serve_remote(q: &str) -> String {
                     post(server, 3, kid, leaving(kid, object));
                     STATE.lock().unwrap().clients.remove(&kid);
                     DIALOGS.lock().unwrap().remove(&kid);
+                    crate::shell::keyboard_left(kid);
                     "0".into()
                 }
                 "w" => {

@@ -379,7 +379,7 @@ impl Card {
             vshaders: HashMap::default(), vpipes: HashMap::default(), gpipes: HashMap::default(), scratch: HashMap::default(), to_depth: null_mut(), cshaders: HashMap::default(), cpipes: HashMap::default(), wrote: vec![], deep: vec![], clears: vec![], unclear: vec![], heads: HashMap::default(), quick: HashMap::default(), quick_vs: HashMap::default(), words: HashMap::default(), bound: None, newer: 0, swept: HashMap::default(), indices: HashMap::default(), quads: (null_mut(), 0), rasters: HashMap::default(),
             shared: null_mut(), game: (0, null_mut(), null_mut()),
         };
-        if crate::shell::GAME.load(Relaxed) && MODE.load(Relaxed) == 1 {
+        if (crate::shell::GAME.load(Relaxed) || crate::keyhost::serving().is_some()) && MODE.load(Relaxed) == 1 {
             com!(dev, 5, &TexDesc { w: 1920, h: 1080, levels: 1, layers: 1, format: 28, samples: [1, 0], usage: 0, bind: 0x28, cpu: 0, misc: 2 } => *const TexDesc, null() => *const u8, &mut c.shared => *mut P);
             if !c.shared.is_null() { com!(dev, 9, c.shared => P, null() => *const u8, &mut c.back => *mut P); }
             let iid: [u8; 16] = [0xb4, 0x3a, 0x5f, 0x03, 0x2e, 0x48, 0x50, 0x4e, 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b];
@@ -1360,7 +1360,7 @@ V main(uint i : SV_VertexID) {{ V o; uint c = i % 3; o.pos = b[i / 3 * {} + c]; 
     }
     fn shows(&self) -> bool { !self.swap.is_null() || !self.shared.is_null() && !self.back.is_null() }
     unsafe fn game_view(&mut self) -> P {
-        let h = crate::shell::game_screen();
+        let h = if crate::entry::ours() { crate::keyhost::overlay() } else { crate::shell::game_screen() };
         if h != self.game.0 {
             drop_com(std::mem::replace(&mut self.game.2, null_mut()));
             drop_com(std::mem::replace(&mut self.game.1, null_mut()));
@@ -1414,7 +1414,8 @@ V main(uint i : SV_VertexID) {{ V o; uint c = i % 3; o.pos = b[i / 3 * {} + c]; 
         }
         if self.whole_screen().is_none() { return; }
         let game = if into_shared { null_mut() } else { self.game_view() };
-        let Some(p) = self.blit_program(img.sel, !game.is_null()) else { return };
+        let above = !game.is_null() && crate::entry::ours();
+        let Some(p) = self.blit_program(if above { 0xfac } else { img.sel }, !game.is_null() || crate::keyhost::serving().is_some()) else { return };
         let v = self.blit.unwrap();
         let view = match self.image(&img) {
             Ok(v) => v,
@@ -1427,7 +1428,8 @@ V main(uint i : SV_VertexID) {{ V o; uint c = i % 3; o.pos = b[i / 3 * {} + c]; 
         let s = self.sampler(&[2 | 2 << 3, 0, 1 << 20 | 1 << 22, 0]);
         let plain = self.blend([0, 15, 0, 0, 0, 0, 0, 0]);
         let over = self.blend([1 << 30 | 4 | 5 << 8, 15, 0, 0, 0, 0, 0, 0]);
-        let opaque = if game.is_null() { None } else { self.blit_program(0xfac, false) };
+        let opaque = if game.is_null() { None } else { self.blit_program(if above { img.sel } else { 0xfac }, false) };
+        let (game, view) = if above { (view, game) } else { (game, view) };
         com!(@ (), c, 33, 1 => u32, &self.back => *const P, null_mut() => P);
         com!(@ (), c, 43, self.raster => P);
         com!(@ (), c, 44, 1 => u32, [0.0, 0.0, r[2] as f32, r[3] as f32, 0.0, 1.0f32].as_ptr() => *const f32);

@@ -69,10 +69,12 @@ unsafe extern "system" fn handle(h: *mut c_void, m: u32, w: usize, l: isize) -> 
             EndPaint(h, ps.as_ptr() as _);
             0
         }
+        0x100 if l >> 30 & 1 == 1 => 0,
         0x100 | 0x101 if crate::pad::key(w, m == 0x100) => 0,
+        crate::entry::SHOW..=0x8003 if crate::entry::message(h, m) => 0,
         0x08 => { crate::pad::release_keys(); 0 }
         0xff => { crate::pad::raw(l); DefWindowProcW(h, m, w, l) }
-        0x03 | 0x05 => { crate::offer::place(h); DefWindowProcW(h, m, w, l) }
+        0x03 | 0x05 => { crate::offer::place(h); crate::entry::place(h); DefWindowProcW(h, m, w, l) }
         0x14 => 1,
         0x113 => {
             static LAST: AtomicU64 = AtomicU64::new(0);
@@ -97,7 +99,7 @@ unsafe fn main_loop() {
     AdjustWindowRect(r.as_mut_ptr(), OVERLAPPED, 0);
     let h = CreateWindowExW(0, class.as_ptr(), wide("Orbit4 - starting").as_ptr(), OVERLAPPED, i32::MIN, i32::MIN, r[2] - r[0], r[3] - r[1], null_mut(), null_mut(), module, null_mut());
     if h.is_null() { crate::log!("the output window could not be opened (error {})", GetLastError()); return; }
-    ShowWindow(h, 4);
+    if std::env::args().any(|a| a == "--live" || a == "--press") { ShowWindow(h, 4); } else { ShowWindow(h, 5); SetForegroundWindow(h); }
     HANDLE.store(h as u64, Relaxed);
     let pads: [u64; 2] = [1 | 5 << 16, h as u64];
     if RegisterRawInputDevices(pads.as_ptr() as _, 1, 16) == 0 { crate::log!("PlayStation controllers will not work (error {})", GetLastError()); }

@@ -1,6 +1,6 @@
 [package]
 name = "orbit4"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Experimental PS4 system-software emulator"

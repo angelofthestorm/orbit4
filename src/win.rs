@@ -63,6 +63,7 @@ extern "system" {
     pub fn GetRawInputData(h: *mut c_void, what: u32, data: *mut c_void, size: *mut u32, header: u32) -> u32;
     pub fn GetRawInputDeviceInfoW(h: *mut c_void, what: u32, data: *mut c_void, size: *mut u32) -> u32;
     pub fn ShowWindow(h: *mut c_void, c: i32) -> i32;
+    pub fn SetForegroundWindow(h: *mut c_void) -> i32;
     pub fn SetTimer(h: *mut c_void, id: usize, ms: u32, f: *mut c_void) -> usize;
     pub fn SetWindowTextW(h: *mut c_void, t: *const u16) -> i32;
     pub fn InvalidateRect(h: *mut c_void, r: *mut c_void, erase: i32) -> i32;

@@ -116,6 +116,8 @@ unsafe fn serve() {
                         crate::raster::card::fetch(picture);
                         if mem::readable(picture, 1920 * 1080 * 4) && (0..1920 * 1080).step_by(997).any(|i| *((picture + i * 4) as *const u32) & 0xf0f0f0 != 0) { crate::splash::READY.store(true, Relaxed); }
                     }
+                } else if crate::keyhost::waiting() && frames % 10 == 0 && { crate::raster::card::fetch(picture); mem::readable(picture, 1920 * 1080 * 4) && (0..1920 * 1080).step_by(997).any(|i| *((picture + i * 4) as *const u32) & 0xf0f0f0 != 0) } {
+                    crate::keyhost::seen();
                 } else if !crate::raster::card::present(picture, crate::window::wanted()) { crate::window::show(picture); }
                 crate::raster::WORST.fetch_max(shown.elapsed().as_micros() as u64, Relaxed);
                 *LAST_SHOWN.lock().unwrap() = Some(Instant::now());

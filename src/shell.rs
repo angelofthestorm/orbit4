@@ -74,7 +74,7 @@ pub fn start_game_side() {
             let Ok(line) = line else { break };
             if let Some(rest) = line.strip_prefix("answer ") {
                 let (id, a) = rest.split_once(' ').unwrap_or((rest, ""));
-                if let Some(s) = ASKS.lock().unwrap().remove(&u32::from_str_radix(id, 16).unwrap_or(0)) { let _ = s.send(a.to_string()); }
+                answered(id, a);
                 continue;
             }
             let w: Vec<&str> = line.split_whitespace().collect();
@@ -98,19 +98,20 @@ fn tell_menu(line: &str) {
     let _ = writeln!(o, "{line}");
     let _ = o.flush();
 }
+pub fn answered(id: &str, a: &str) { if let Some(s) = ASKS.lock().unwrap().remove(&u32::from_str_radix(id, 16).unwrap_or(0)) { let _ = s.send(a.to_string()); } }
 static ASKS: Mutex<std::collections::BTreeMap<u32, Sender<String>>> = Mutex::new(std::collections::BTreeMap::new());
 pub fn ask(q: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let id = NEXT.fetch_add(1, Relaxed);
     let (tx, rx) = std::sync::mpsc::channel();
     ASKS.lock().unwrap().insert(id, tx);
-    tell_menu(&format!("ask {id:x} {q}"));
+    if GAME.load(Relaxed) { tell_menu(&format!("ask {id:x} {q}")); } else { crate::keyhost::say(format!("ask {id:x} {q}")); }
     let a = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_default();
     ASKS.lock().unwrap().remove(&id);
     a
 }
 pub fn running() { tell_menu("running"); }
-pub fn screen(handle: u64) { crate::log!("shell: pictures shared as {handle:#x}"); tell_menu(&format!("screen {handle:x}")); }
+pub fn screen(handle: u64) { crate::log!("shell: pictures shared as {handle:#x}"); let l = format!("screen {handle:x}"); if GAME.load(Relaxed) { tell_menu(&l) } else { crate::keyhost::tell(&l) } }
 
 pub const GAME_APP: u32 = 0x6000_0100;
 const MENU_APP: u32 = 0x6000_0001;
@@ -226,7 +227,16 @@ pub fn controller_focus(app: u32) {
     HELD.store(if app == GAME_APP { crate::pad::buttons_now() } else { 0 }, Relaxed);
     if app == GAME_APP { crate::pad::forward_now(); } else { say("pad 0 80808080 0"); }
 }
-fn game_has_controller() -> bool { CONTROLLER.load(Relaxed) == GAME_APP && running_title().is_some() }
+fn game_has_controller() -> bool { CONTROLLER.load(Relaxed) == GAME_APP && KEYBOARD.load(Relaxed) == 0 && running_title().is_some() }
+static KEYBOARD: AtomicU32 = AtomicU32::new(0);
+pub fn keyboard(client: u32) {
+    if KEYBOARD.swap(client, Relaxed) == client { return; }
+    crate::log!("shell: the game's keyboard {}", if client != 0 { "opened" } else { "closed" });
+    crate::pad::release_keys();
+    if client != 0 { say("pad 0 80808080 0"); } else if CONTROLLER.load(Relaxed) == GAME_APP { HELD.store(crate::pad::buttons_now(), Relaxed); crate::pad::forward_now(); }
+}
+pub fn keyboard_left(client: u32) { if KEYBOARD.load(Relaxed) == client { keyboard(0); } }
+pub fn player() -> i32 { LAUNCHED_BY.load(Relaxed) }
 pub fn controller(buttons: u32, sticks: [u8; 4], triggers: [u8; 2]) {
     if GAME.load(Relaxed) || !game_has_controller() { return; }
     if buttons & crate::pad::PS != 0 {
@@ -394,6 +404,31 @@ impl Write for Pipe {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.run(|h, o| unsafe { WriteFile(h, b.as_ptr(), b.len() as u32, std::ptr::null_mut(), o) }) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
+pub fn adopt(title: &str) {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let id = std::env::var("ORBIT4_KEYBOARD_FOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let h = unsafe { crate::win::OpenProcess(0x10_0000, 0, id) };
+    if h.is_null() { return; }
+    let (to, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || for _ in lines {});
+    *RUNNING.lock().unwrap() = Some(Game { title: title.into(), process: Process { id, handle: unsafe { OwnedHandle::from_raw_handle(h as _) } }, to, pipes: [0; 2], suspended: false, closing: false });
+    if crate::user::front() != -1 { LAUNCHED_BY.store(crate::user::front(), Relaxed); }
+    let now = Some(std::time::Instant::now());
+    *LAUNCHED_AT.lock().unwrap() = now;
+    *SPLASH.lock().unwrap() = now;
+    splash(true);
+    crate::log!("shell: {title} (process {id}) is served with keyboards");
+    tell(event::LAUNCH_START, title);
+    tell(event::LAUNCH_END, title);
+    end_splash(LAUNCH_LEAST);
+    let mut calm = 0;
+    for _ in 0..600 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        calm = if SPLASH.lock().unwrap().is_none() && CONTROLLER.load(Relaxed) == GAME_APP { calm + 1 } else { 0 };
+        if calm == 15 { return crate::keyhost::tell("ready"); }
+    }
+    crate::log!("shell: the menu never settled behind {title}");
+}
 fn writer(mut input: Pipe) -> Sender<String> {
     let (to, lines) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || for l in lines { if writeln!(input, "{l}").and_then(|_| input.flush()).is_err() { break; } });
@@ -420,6 +455,7 @@ fn follow(title: String, id: u32, output: Pipe) {
         was.process.wait();
         if SPLASH.lock().unwrap().take().is_some() { splash(false); }
         SCREEN.store(0, Relaxed);
+        KEYBOARD.store(0, Relaxed);
         crate::sound::QUIET.store(false, Relaxed);
         if CONTROLLER.load(Relaxed) == GAME_APP { controller_focus(0); }
         if !was.closing { tell(event::KILL_START, &title); }
