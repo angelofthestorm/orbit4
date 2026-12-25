@@ -21,7 +21,7 @@ unsafe fn text(at: u64, n: usize) -> String {
     for i in 0..n as u64 { if !mem::readable(at + i, 1) { break; } let c = *((at + i) as *const u8); if c == 0 { break; } s.push(c); }
     String::from_utf8_lossy(&s).into_owned()
 }
-fn valid(name: &str) -> bool { !name.is_empty() && name.len() < 32 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') }
+fn valid(name: &str) -> bool { !name.is_empty() && name.len() < 32 && !name.starts_with('.') && !name.ends_with('.') && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'@' | b'.')) }
 
 fn folder(user: u32, title: &str, dir: &str) -> String { format!("/user/home/{user:x}/savedata/{title}/{dir}") }
 fn host(path: &str) -> Option<PathBuf> { fs::writable(path) }
@@ -46,9 +46,17 @@ pub unsafe fn initialize(_: &Frame) -> u64 { 0 }
 
 pub unsafe fn mount2(f: &Frame) -> u64 {
     let (req, res) = (f.arg(0), f.arg(1));
-    let (user, name, blocks, mode) = (r32(req), text(r64(req + 8), 32), r64(req + 16), r32(req + 24));
-    let Some(title) = fs::title() else { return PARAMETER };
-    if !valid(&name) || r64(req + 8) == 0 { return PARAMETER; }
+    mount(r32(req), fs::title(), text(r64(req + 8), 32), r64(req + 16), r32(req + 24), res)
+}
+pub unsafe fn mount1(f: &Frame) -> u64 {
+    let (req, res) = (f.arg(0), f.arg(1));
+    mount(r32(req), title_at(r64(req + 8)), text(r64(req + 16), 32), r64(req + 32), r32(req + 40), res)
+}
+unsafe fn mount(user: u32, title: Option<String>, name: String, blocks: u64, mode: u32, res: u64) -> u64 {
+    let Some(title) = title.filter(|_| valid(&name)) else {
+        log!("save data: refused to mount {name:?}");
+        return PARAMETER;
+    };
     let path = folder(user, &title, &name);
     let Some(dir) = host(&path) else { return PARAMETER };
     let create = mode & (4 | 32) != 0;
@@ -93,18 +101,33 @@ pub unsafe fn mount_info(f: &Frame) -> u64 {
     w64(f.arg(1) + 8, blocks.saturating_sub(used));
     0
 }
+fn field(kind: u32) -> Option<(usize, usize)> {
+    Some(match kind { 0 => (0, PARAM_SIZE), 1 => (0, 128), 2 => (128, 128), 3 => (256, 1024), 4 => (1280, 4), 5 => (1288, 8), _ => return None })
+}
 fn param_file(n: usize) -> Option<PathBuf> { host(&fs::mounted(&format!("/savedata{n}"))?).map(|d| d.join("sce_sys/param.bin")) }
 pub unsafe fn set_param(f: &Frame) -> u64 {
     let (Some(n), kind, at, size) = (mount_point(f.arg(0)), f.arg(1) as u32, f.arg(2), f.arg(3) as usize) else { return PARAMETER };
     let Some(file) = param_file(n) else { return NOT_MOUNTED };
     let mut p = std::fs::read(&file).unwrap_or_default();
     p.resize(PARAM_SIZE, 0);
-    let (off, len) = match kind { 0 => (0, PARAM_SIZE), 1 => (0, 128), 2 => (128, 128), 3 => (256, 1024), 4 => (1280, 4), _ => (1288, 8) };
+    let Some((off, len)) = field(kind) else { return PARAMETER };
     let len = len.min(size.max(if kind == 0 { PARAM_SIZE } else { 0 }));
     if !mem::readable(at, len as u64) { return PARAMETER; }
     p[off..off + len].copy_from_slice(std::slice::from_raw_parts(at as *const u8, len));
     if kind != 5 { let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()); p[1288..1296].copy_from_slice(&t.to_le_bytes()); }
     let _ = std::fs::write(file, p);
+    0
+}
+pub unsafe fn get_param(f: &Frame) -> u64 {
+    let (Some(n), kind, at, size) = (mount_point(f.arg(0)), f.arg(1) as u32, f.arg(2), f.arg(3) as usize) else { return PARAMETER };
+    let Some(file) = param_file(n) else { return NOT_MOUNTED };
+    let mut p = std::fs::read(&file).unwrap_or_default();
+    p.resize(PARAM_SIZE, 0);
+    let Some((off, len)) = field(kind) else { return PARAMETER };
+    let len = len.min(size);
+    if !mem::writable(at, len as u64) { return PARAMETER; }
+    put(at, &p[off..off + len]);
+    if f.arg(4) != 0 { w64(f.arg(4), len as u64); }
     0
 }
 pub unsafe fn save_icon(f: &Frame) -> u64 {
@@ -125,6 +148,43 @@ pub unsafe fn load_icon(f: &Frame) -> u64 {
     w64(f.arg(1) + 16, b.len() as u64);
     0
 }
+fn recover_worlds(loose: &std::path::Path, saves: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            if e.file_type()?.is_dir() { copy(&e.path(), &to.join(e.file_name()))? } else { std::fs::copy(e.path(), to.join(e.file_name()))?; }
+        }
+        Ok(())
+    }
+    let Ok(list) = std::fs::read_dir(loose) else { return };
+    for e in list.flatten() {
+        let (world, id) = (e.path().join("P"), e.file_name().to_string_lossy().into_owned());
+        let (name, mark) = (format!("BedrockWorld{id}P1"), e.path().join("copied"));
+        let to = saves.join(&name);
+        if !valid(&name) || !id.ends_with('@') || mark.exists() || to.exists() { continue; }
+        let Ok(changed) = std::fs::metadata(world.join("level.dat")).and_then(|m| m.modified()) else { continue };
+        let part = saves.join(format!(".{name}"));
+        let _ = std::fs::remove_dir_all(&part);
+        let done = (|| {
+            copy(&world, &part)?;
+            std::fs::create_dir_all(part.join("sce_sys"))?;
+            std::fs::write(part.join("sce_sys/blocks"), (used_blocks(&part) * 2).max(960).to_string())?;
+            let mut p = vec![0u8; PARAM_SIZE];
+            p[..9].copy_from_slice(b"Minecraft");
+            let title = std::fs::read(world.join("levelname.txt")).unwrap_or_default();
+            let n = title.len().min(127);
+            p[128..128 + n].copy_from_slice(&title[..n]);
+            let t = changed.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            p[1288..1296].copy_from_slice(&t.to_le_bytes());
+            std::fs::write(part.join("sce_sys/param.bin"), p)?;
+            std::fs::rename(&part, &to)?;
+            std::fs::write(&mark, name.as_bytes())
+        })();
+        if done.is_err() { let _ = std::fs::remove_dir_all(&part); }
+        log!("save data: loose world {id} -> {name}: {}", if done.is_ok() { "copied" } else { "could not be copied" });
+    }
+}
 pub unsafe fn dir_name_search(f: &Frame) -> u64 {
     let (c, r) = (f.arg(0), f.arg(1));
     let user = r32(c);
@@ -132,6 +192,7 @@ pub unsafe fn dir_name_search(f: &Frame) -> u64 {
     let pattern = if r64(c + 16) == 0 { "%".to_string() } else { text(r64(c + 16), 32) };
     let (key, descending) = (r32(c + 24), r32(c + 28) == 1);
     let base = host(&format!("/user/home/{user:x}/savedata/{title}"));
+    if let (true, Some(b), Some(loose)) = (pattern.starts_with("BedrockWorld"), &base, host("/minecraftWorlds")) { recover_worlds(&loose, b); }
     let matches = |n: &str| match pattern.find('%') { Some(i) => n.starts_with(&pattern[..i]) && n.ends_with(&pattern[i + 1..]), None => n == pattern };
     let mut found: Vec<(String, PathBuf)> = base.and_then(|b| std::fs::read_dir(b).ok()).map(|d| d.flatten().filter(|e| e.path().is_dir())
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(n, _)| valid(n) && matches(n)).collect()).unwrap_or_default();
@@ -196,4 +257,33 @@ pub unsafe fn temporary_mount(f: &Frame) -> u64 {
     put(f.arg(1), &mp);
     log!("temporary data: mount /temp0{}", if f.arg(0) & 1 != 0 { " (emptied)" } else { "" });
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn names() {
+        assert!(valid("BedrockWorldjEzxSE4cZ3U@P1") && valid("CUSA00744-261225015226.1") && valid("SAVEDATA00"));
+        assert!(!valid("") && !valid("..") && !valid("a/b") && !valid("a\\b") && !valid(".a") && !valid("a.") && !valid("../a") && !valid(&"x".repeat(32)));
+    }
+    #[test] fn worlds_are_copied_once() {
+        let d = std::env::temp_dir().join(format!("orbit4-worlds-{}", std::process::id()));
+        let (loose, saves) = (d.join("minecraftWorlds"), d.join("saves"));
+        std::fs::create_dir_all(loose.join("AbC-_1@/P/db")).unwrap();
+        std::fs::create_dir_all(loose.join("empty@/P")).unwrap();
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(loose.join("AbC-_1@/P/level.dat"), b"level").unwrap();
+        std::fs::write(loose.join("AbC-_1@/P/levelname.txt"), b"My World").unwrap();
+        std::fs::write(loose.join("AbC-_1@/P/db/CURRENT"), b"x").unwrap();
+        recover_worlds(&loose, &saves);
+        let w = saves.join("BedrockWorldAbC-_1@P1");
+        assert_eq!(std::fs::read(w.join("db/CURRENT")).unwrap(), b"x");
+        assert_eq!(&std::fs::read(w.join("sce_sys/param.bin")).unwrap()[128..136], b"My World");
+        assert!(loose.join("AbC-_1@/P/level.dat").exists());
+        assert_eq!(std::fs::read_dir(&saves).unwrap().count(), 1);
+        std::fs::remove_dir_all(&w).unwrap();
+        recover_worlds(&loose, &saves);
+        assert!(!w.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
