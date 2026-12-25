@@ -54,6 +54,7 @@ fn begin(dump: &std::path::Path, title: &str) -> std::io::Result<()> {
     let _ = std::fs::copy("runtime/registry.txt", folder.join("runtime/registry.txt"));
     const BELOW_NORMAL: u32 = 0x4000;
     let mut child = Command::new(std::env::current_exe()?).arg(std::path::absolute(dump)?).args(["--no-window", "--quick"])
+        .args(crate::sound::MUTE.load(Relaxed).then_some("--mute")).args(crate::sound::RECORD.load(Relaxed).then_some("--record"))
         .current_dir(std::path::absolute(folder)?).env("ORBIT4_KEYBOARD", title).env("ORBIT4_KEYBOARD_FOR", std::process::id().to_string())
         .creation_flags(BELOW_NORMAL).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     unsafe {
@@ -142,6 +143,16 @@ pub fn serving() -> Option<&'static str> {
     static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     V.get_or_init(|| if crate::shell::helper().is_some() { None } else { std::env::var("ORBIT4_KEYBOARD").ok() }).as_deref()
 }
+pub fn sound(open: bool) {
+    if serving().is_none() { return; }
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    let turn = TURN.fetch_add(1, Relaxed) + 1;
+    if open { crate::sound::QUIET.store(false, Relaxed); return; }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        if TURN.load(Relaxed) == turn { crate::sound::QUIET.store(true, Relaxed); }
+    });
+}
 static SEEN: AtomicBool = AtomicBool::new(false);
 pub fn waiting() -> bool { serving().is_some() && !SEEN.load(Relaxed) }
 pub fn seen() {
@@ -154,6 +165,8 @@ pub fn tell(line: &str) {
     let _ = o.flush();
 }
 pub fn serve() {
+    crate::sound::NO_MUSIC.store(true, Relaxed);
+    crate::sound::QUIET.store(true, Relaxed);
     std::thread::spawn(|| {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };

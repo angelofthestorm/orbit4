@@ -12,6 +12,8 @@ pub static RECORD: AtomicBool = AtomicBool::new(false);
 
 pub static MUTE: AtomicBool = AtomicBool::new(false);
 pub static QUIET: AtomicBool = AtomicBool::new(false);
+pub static NO_MUSIC: AtomicBool = AtomicBool::new(false);
+const MUSIC: usize = 8;
 
 struct Speaker { out: *mut c_void, event: *mut c_void, data: Vec<[i16; FRAMES * 2]>, heads: Vec<[u64; 6]>, next: usize }
 impl Speaker {
@@ -51,8 +53,10 @@ pub fn serve(played: impl Fn(u64) -> bool) {
     let mut speaker = if MUTE.load(SeqCst) { None } else { Speaker::open() };
     let mut ports = vec![Port { queue: VecDeque::new(), playing: false, fed: Instant::now(), format: (u32::MAX, 0), gaps: 0 }; PORTS];
     let mut kept: Vec<u8> = vec![];
-    let (mut due, mut last, mut tick, mut heard) = (Instant::now(), Instant::now(), 0u64, false);
+    let (mut due, mut last, mut tick, mut heard, mut turn) = (Instant::now(), Instant::now(), 0u64, false, Instant::now());
     loop {
+        if turn.elapsed() > Duration::from_millis(500) { last = Instant::now(); }
+        turn = Instant::now();
         collect(&mut ports);
         if !played((1 << PORTS) - 1) { return; }
         match &mut speaker {
@@ -77,7 +81,8 @@ pub fn serve(played: impl Fn(u64) -> bool) {
             let late = p.fed.elapsed() > Duration::from_millis(60);
             if p.queue.len() >= RESERVE || late { p.playing = true; }
             if !p.playing { continue; }
-            for s in &mut sum { if let Some(v) = p.queue.pop_front() { s[0] += v[0]; s[1] += v[1]; } else { p.playing = false; } }
+            let level = if n == MUSIC && NO_MUSIC.load(SeqCst) { 0.0 } else { 1.0 };
+            for s in &mut sum { if let Some(v) = p.queue.pop_front() { s[0] += v[0] * level; s[1] += v[1] * level; } else { p.playing = false; } }
             if !p.playing && !late { p.gaps += 1; if p.gaps.is_power_of_two() { crate::log!("sound: port {n} ran dry ({} times)", p.gaps); } }
         }
         if !QUIET.load(SeqCst) { for i in 0..FRAMES { for k in 0..2 { block[i * 2 + k] = (sum[i][k].clamp(-1.0, 1.0) * 32767.0) as i16; } } }

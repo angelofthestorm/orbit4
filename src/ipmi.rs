@@ -613,8 +613,6 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
     Ok(0)
 }
 
-static DIALOGS: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
-pub fn game_keyboard_open() -> bool { !DIALOGS.lock().unwrap().is_empty() }
 static TRACE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 unsafe fn dump_clients() {
     let h = LOCAL.lock().unwrap().servers.values().find(|s| s.name == "SceImeService").map(|s| s.handler).unwrap_or(0);
@@ -761,7 +759,6 @@ pub fn serve_remote(q: &str) -> String {
                     d.extend((ins.len() as u32).to_le_bytes()); d.extend((rooms.len() as u32).to_le_bytes());
                     for b in &ins { d.extend((b.len() as u32).to_le_bytes()); d.extend(b); }
                     for r in &rooms { d.extend(r.to_le_bytes()); }
-                    if method == 6 { DIALOGS.lock().unwrap().insert(kid); }
                     if once(format!("game call {method}")) { crate::log!("ipmi: the game calls method {method:#x} of {service}"); }
                     let (status, outs) = post(server, 0x41, kid, d).wait().unwrap_or((0x8002_0003, vec![]));
                     if method == 2 { crate::shell::keyboard(if status == 1 { kid } else { 0 }); }
@@ -774,7 +771,7 @@ pub fn serve_remote(q: &str) -> String {
                     d.extend(session.to_le_bytes()); d.extend(method.to_le_bytes()); d.extend(request.to_le_bytes()); d.extend((ins.len() as u32).to_le_bytes());
                     for b in &ins { d.extend((b.len() as u32).to_le_bytes()); d.extend(b); }
                     RESULTS.lock().unwrap().insert((kid, request), None);
-                    if method == 4 { DIALOGS.lock().unwrap().insert(kid); crate::shell::keyboard(kid); }
+                    if method == 4 { crate::shell::keyboard(kid); }
                     if once(format!("game start {method}")) { crate::log!("ipmi: the game starts method {method:#x} of {service}"); }
                     post(server, 0x43, kid, d);
                     format!("{request:x}")
@@ -793,7 +790,6 @@ pub fn serve_remote(q: &str) -> String {
                     let object = LOCAL.lock().unwrap().sessions.get(&kid).map_or(0, |s| s.1);
                     post(server, 3, kid, leaving(kid, object));
                     STATE.lock().unwrap().clients.remove(&kid);
-                    DIALOGS.lock().unwrap().remove(&kid);
                     crate::shell::keyboard_left(kid);
                     "0".into()
                 }

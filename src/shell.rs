@@ -206,6 +206,7 @@ pub fn app_focus(app: u32) {
     if app == GAME_APP { resume(app); }
     let old = FOCUS.swap(app, Relaxed);
     crate::log!("shell: screen to {app:#x}");
+    mix();
     if app == GAME_APP || app == 0 { controller_focus(app); }
     if old == app { return; }
     let title = running_title().unwrap_or_default();
@@ -215,14 +216,18 @@ pub fn app_focus(app: u32) {
         tell_app(event::FOCUS_START, &name(app), app);
     });
 }
+fn mix() {
+    if crate::keyhost::serving().is_some() { return; }
+    let game = running_title().is_some();
+    let front = FOCUS.load(Relaxed) == GAME_APP;
+    crate::sound::NO_MUSIC.store(game && front, Relaxed);
+    if game { say(if front { "mute 0" } else { "mute 1" }); }
+}
 pub fn controller_focus(app: u32) {
     let old = CONTROLLER.swap(app, Relaxed);
     if old == app { return; }
     crate::log!("shell: controller to {app:#x}");
-    if running_title().is_some() && (app == GAME_APP || app == 0) && !crate::ipmi::game_keyboard_open() {
-        crate::sound::QUIET.store(app == GAME_APP, Relaxed);
-        say(if app == GAME_APP { "mute 0" } else { "mute 1" });
-    }
+    mix();
     crate::pad::release_keys();
     HELD.store(if app == GAME_APP { crate::pad::buttons_now() } else { 0 }, Relaxed);
     if app == GAME_APP { crate::pad::forward_now(); } else { say("pad 0 80808080 0"); }
@@ -232,6 +237,7 @@ static KEYBOARD: AtomicU32 = AtomicU32::new(0);
 pub fn keyboard(client: u32) {
     if KEYBOARD.swap(client, Relaxed) == client { return; }
     crate::log!("shell: the game's keyboard {}", if client != 0 { "opened" } else { "closed" });
+    crate::keyhost::sound(client != 0);
     crate::pad::release_keys();
     if client != 0 { say("pad 0 80808080 0"); } else if CONTROLLER.load(Relaxed) == GAME_APP { HELD.store(crate::pad::buttons_now(), Relaxed); crate::pad::forward_now(); }
 }
@@ -456,7 +462,7 @@ fn follow(title: String, id: u32, output: Pipe) {
         if SPLASH.lock().unwrap().take().is_some() { splash(false); }
         SCREEN.store(0, Relaxed);
         KEYBOARD.store(0, Relaxed);
-        crate::sound::QUIET.store(false, Relaxed);
+        mix();
         if CONTROLLER.load(Relaxed) == GAME_APP { controller_focus(0); }
         if !was.closing { tell(event::KILL_START, &title); }
         tell(event::KILL_END, &title);

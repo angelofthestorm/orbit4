@@ -192,7 +192,8 @@ fn run() -> Result<(), String> {
     if a.iter().any(|x| x == "--record") { sound::RECORD.store(true, std::sync::atomic::Ordering::Relaxed); }
     if a.iter().any(|x| x == "--quick") || game.is_some() { user::QUICK.store(true, std::sync::atomic::Ordering::Relaxed); pad::assign(user::USER); }
     pad::start(a.iter().position(|x| x == "--press").and_then(|i| a.get(i + 1)).cloned());
-    if a.iter().any(|x| x == "--no-window") { sound::MUTE.store(true, std::sync::atomic::Ordering::Relaxed); } else if !shell::GAME.load(std::sync::atomic::Ordering::Relaxed) { window::open(); }
+    if keyhost::serving().is_some() { sound::MUTE.store(a.iter().any(|x| x == "--mute"), std::sync::atomic::Ordering::Relaxed); }
+    else if a.iter().any(|x| x == "--no-window") { sound::MUTE.store(true, std::sync::atomic::Ordering::Relaxed); } else if !shell::GAME.load(std::sync::atomic::Ordering::Relaxed) { window::open(); }
     kernel::watch();
     let rested = game.is_none() && shell::helper().is_none() && shell::after_rest();
     if rested || !a.iter().any(|x| x == "--quick") && game.is_none() && shell::helper().is_none() { splash::start(); }
