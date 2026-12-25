@@ -445,7 +445,7 @@ mod tests {
         u.send(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01", 0, None).unwrap();
         let mut b = [0u8; 2048];
         let n = u.recv(&mut b, 0).unwrap().0 as usize;
-        let ip: [u8; 4] = b[n.min(41)..].get(..4).unwrap().try_into().unwrap();
+        let ip: [u8; 4] = b[n - 4..n].try_into().unwrap();
         let c = Sock::new(2, 1, 6).unwrap();
         c.connect(&address(ip, 80)).unwrap();
         c.send(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n", 0, None).unwrap();

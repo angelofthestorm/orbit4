@@ -16,6 +16,7 @@ extern "system" {
     fn WinHttpSendRequest(r: H, headers: *const u16, n: u32, body: H, len: u32, total: u32, ctx: usize) -> i32;
     fn WinHttpReceiveResponse(r: H, x: H) -> i32;
     fn WinHttpQueryHeaders(r: H, what: u32, name: *const u16, out: *mut u32, n: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpQueryOption(h: H, what: u32, out: *mut u16, n: *mut u32) -> i32;
     fn WinHttpReadData(r: H, out: *mut u8, n: u32, got: *mut u32) -> i32;
     fn WinHttpSetTimeouts(h: H, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
     fn WinHttpCloseHandle(h: H) -> i32;
@@ -24,6 +25,7 @@ extern "system" {
 pub const VERSION: &str = match option_env!("ORBIT4_TEST_VERSION") { Some(v) => v, None => env!("CARGO_PKG_VERSION") };
 const FEED: &str = match option_env!("ORBIT4_TEST_FEED") { Some(v) => v, None => "https://api.github.com/repos/angelofthestorm/orbit4/releases/latest" };
 const FILES: &str = match option_env!("ORBIT4_TEST_FILES") { Some(v) => v, None => "https://github.com/angelofthestorm/orbit4/releases/download/" };
+const PAGES: &str = match option_env!("ORBIT4_TEST_PAGES") { Some(v) => v, None => "https://github.com/angelofthestorm/orbit4/releases/" };
 const LARGEST: u64 = 256 << 20;
 
 pub static DONE: AtomicU64 = AtomicU64::new(0);
@@ -37,7 +39,9 @@ pub fn page(version: &str) -> String { format!("https://github.com/angelofthesto
 struct Handle(H);
 impl Drop for Handle { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCloseHandle(self.0); } } } }
 
-fn get(url: &str, limit: u64, seen: impl Fn(u64) -> bool) -> Result<Vec<u8>, String> {
+struct Reply { r: Handle, _c: Handle, _s: Handle }
+
+fn ask(verb: &str, url: &str) -> Result<Reply, String> {
     let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let (secure, rest) = match url.split_once("://") { Some(("https", r)) => (true, r), Some(("http", r)) => (false, r), _ => return Err("the address is not valid".into()) };
     let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -48,11 +52,18 @@ fn get(url: &str, limit: u64, seen: impl Fn(u64) -> bool) -> Result<Vec<u8>, Str
         if s.0.is_null() { return Err(offline()); }
         WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 20_000);
         let c = Handle(WinHttpConnect(s.0, w(host).as_ptr(), port, 0));
-        let r = Handle(if c.0.is_null() { null_mut() } else { WinHttpOpenRequest(c.0, null_mut(), w(&format!("/{path}")).as_ptr(), null_mut(), null_mut(), null_mut(), if secure { 0x0080_0000 } else { 0 }) });
+        let r = Handle(if c.0.is_null() { null_mut() } else { WinHttpOpenRequest(c.0, w(verb).as_ptr(), w(&format!("/{path}")).as_ptr(), null_mut(), null_mut(), null_mut(), if secure { 0x0080_0000 } else { 0 }) });
         if r.0.is_null() || WinHttpSendRequest(r.0, null_mut(), 0, null_mut(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, null_mut()) == 0 { return Err(offline()); }
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, 19 | 0x2000_0000, null_mut(), &mut code, &mut n, null_mut());
         match code { 200 => {} 403 | 429 => return Err("GitHub is not answering more requests right now. Try again in an hour.".into()), _ => return Err(format!("GitHub answered with error {code}.")) }
+        Ok(Reply { r, _c: c, _s: s })
+    }
+}
+
+fn get(url: &str, limit: u64, seen: impl Fn(u64) -> bool) -> Result<Vec<u8>, String> {
+    let Reply { r, _c, _s } = &ask("GET", url)?;
+    unsafe {
         let mut out = Vec::new();
         let mut b = vec![0u8; 65536];
         loop {
@@ -64,6 +75,16 @@ fn get(url: &str, limit: u64, seen: impl Fn(u64) -> bool) -> Result<Vec<u8>, Str
             if !seen(out.len() as u64) { return Err(String::new()); }
         }
     }
+}
+
+fn head(url: &str) -> Result<(String, u64), String> {
+    let a = ask("HEAD", url)?;
+    let (mut at, mut n, mut size, mut four) = ([0u16; 2048], 4096u32, 0u32, 4u32);
+    unsafe {
+        if WinHttpQueryOption(a.r.0, 34, at.as_mut_ptr(), &mut n) == 0 { n = 0; }
+        if WinHttpQueryHeaders(a.r.0, 5 | 0x2000_0000, null_mut(), &mut size, &mut four, null_mut()) == 0 { size = 0; }
+    }
+    Ok((String::from_utf16_lossy(&at[..n as usize / 2]).trim_end_matches('\0').into(), size as u64))
 }
 
 enum Json { Text(String), Number(f64), List(Vec<Json>), Map(Vec<(String, Json)>), Other(bool) }
@@ -159,7 +180,30 @@ fn read(feed: &[u8]) -> Result<Option<Release>, String> {
     Ok(Some(Release { version: version.into(), url: format!("{FILES}v{version}/{name}"), size, sha: sha.to_ascii_lowercase() }))
 }
 
-pub fn check() -> Result<Option<Release>, String> { read(&get(FEED, 4 << 20, |_| true)?) }
+fn listed(html: &str, version: &str) -> Option<String> {
+    let name = format!("/download/v{version}/Orbit4-{version}-windows-x64-portable.zip\"");
+    let own = html.split_once(&name)?.1;
+    let own = own.split("href=\"").next()?;
+    let sha = own.split_once("sha256:")?.1.get(..64)?;
+    sha.bytes().all(|c| c.is_ascii_hexdigit()).then(|| sha.to_ascii_lowercase())
+}
+
+fn look() -> Result<Option<Release>, String> {
+    let bad = || "GitHub's release page could not be read.".to_string();
+    let at = head(&format!("{PAGES}latest"))?.0;
+    let version = at.rsplit_once("/tag/v").map(|x| x.1).filter(|v| numbers(v).is_some()).ok_or_else(bad)?;
+    if !newer(version, VERSION) { return Ok(None); }
+    let html = get(&format!("{PAGES}expanded_assets/v{version}"), 4 << 20, |_| true)?;
+    let sha = listed(&String::from_utf8_lossy(&html), version).ok_or_else(bad)?;
+    let url = format!("{FILES}v{version}/Orbit4-{version}-windows-x64-portable.zip");
+    let size = head(&url)?.1;
+    if size == 0 || size > LARGEST { return Err(bad()); }
+    Ok(Some(Release { version: version.into(), url, size, sha }))
+}
+
+pub fn check() -> Result<Option<Release>, String> {
+    get(FEED, 4 << 20, |_| true).and_then(|f| read(&f)).or_else(|e| look().map_err(|_| e))
+}
 
 pub fn supported(root: &Path) -> bool {
     let same = |a: &Path, b: &Path| matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
@@ -294,6 +338,18 @@ mod tests {
         assert_eq!(read(feed("v99.0.1", "x", r#","prerelease":true"#).as_bytes()), Ok(None));
         assert!(read(b"<html>").is_err() && read(b"").is_err() && read(b"{\"tag_name\":\"v9").is_err() && read(&b"[".repeat(9999)).is_err());
         assert!(read(feed("v99.0.1/../../x", "x", "").as_bytes()) == Ok(None));
+    }
+    #[test]
+    fn reads_the_release_page() {
+        let item = |f: &str, sha: &str| format!(r#"<a href="/a/b/releases/download/v9.0.1/{f}"><span>{f}</span></a> <span>{sha}</span>"#);
+        let (exe, zip) = ("Orbit4-9.0.1-windows-x64-installer.exe", "Orbit4-9.0.1-windows-x64-portable.zip");
+        let (a, b) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "bC".repeat(32)));
+        assert_eq!(listed(&(item(exe, &a) + &item(zip, &b)), "9.0.1"), Some("bc".repeat(32)));
+        assert_eq!(listed(&(item(zip, "") + &item(exe, &a)), "9.0.1"), None);
+        assert_eq!(listed(&item(zip, "sha256:12"), "9.0.1"), None);
+        assert_eq!(listed(&item(zip, &format!("sha256:{}", "z".repeat(64))), "9.0.1"), None);
+        assert_eq!(listed(&item(exe, &a), "9.0.1"), None);
+        assert_eq!(listed(&item(zip, &b), "9.0.2"), None);
     }
     #[test]
     fn replaces_programs_and_keeps_the_rest() {
