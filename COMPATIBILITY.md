@@ -7,6 +7,7 @@ Every result comes from a real test. Games that are not listed have not been tes
 | Dead Cells | CUSA11253 | US | In game | 60 fps | 01.00 | 0.2.0 | 2026-12-24 | Runs start and play. Not tested beyond the first area. |
 | Gimmick! 2 | CUSA50059 | US | In game | 60 fps | 01.00 | 0.2.0 | 2026-12-24 | Slows to between 4 and 30 fps while the star is out. Only the first level is tested. |
 | Minecraft | CUSA00744 | US | In game | 50 to 60 fps | 01.00, 03.26 | 0.2.7 | 2026-12-24 | Worlds load and play, with or without the update. Worlds are saved and can be loaded again after a restart. |
+| Mortal Kombat 11 | CUSA11518 | US | In game | 50 to 60 fps | 01.00 | 0.2.13 | 2026-12-25 | Fights and Klassic Towers play. Menus run at 30 fps. Story mode stops the game, because its movies cannot be played yet. A crash while a match loads has been seen. The first start shows a black screen for about three minutes while graphics are prepared. |
 
 ## What each status means
 

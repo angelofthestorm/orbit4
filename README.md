@@ -21,7 +21,7 @@ Orbit4 is not affiliated with or endorsed by Sony Interactive Entertainment. It 
 
 ### Game compatibility
 
-Three games have been tested so far, and all three reach gameplay: Dead Cells, Gimmick! 2 and Minecraft. The **[compatibility list](https://github.com/angelofthestorm/orbit4/blob/main/COMPATIBILITY.md)** has the title ID, status, speed and known faults of each. Expect other games to have problems.
+Four games have been tested so far, and all four reach gameplay: Dead Cells, Gimmick! 2, Minecraft and Mortal Kombat 11. The **[compatibility list](https://github.com/angelofthestorm/orbit4/blob/main/COMPATIBILITY.md)** has the title ID, status, speed and known faults of each. Expect other games to have problems.
 
 Tried another game? [Report how it runs](https://github.com/angelofthestorm/orbit4/issues/new?template=compatibility.yml) and it can join the list.
 
@@ -69,8 +69,8 @@ The [Releases page](https://github.com/angelofthestorm/orbit4/releases) has two 
 
 | File | What it is |
 |---|---|
-| `Orbit4-0.2.12-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
-| `Orbit4-0.2.12-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
+| `Orbit4-0.2.13-windows-x64-installer.exe` | **Installer.** Open it and choose where Orbit4 should go: your Desktop, your Downloads, or any other folder you can write to. The last page shows where the files are |
+| `Orbit4-0.2.13-windows-x64-portable.zip` | **Portable copy, with source code.** Nothing to install: unpack it and open `Orbit4.exe`. The `source` folder holds the code its programs were built from |
 
 Either way, everything Orbit4 uses stays in its own folder. You can move the folder, or delete it to remove Orbit4 with its firmware, games and saved data.
 
@@ -201,7 +201,7 @@ The last command creates the installer and the portable zip in `release`. Run it
 Each release lists the SHA-256 of both files. To compare yours:
 
 ```powershell
-Get-FileHash Orbit4-0.2.12-windows-x64-portable.zip
+Get-FileHash Orbit4-0.2.13-windows-x64-portable.zip
 ```
 
 You can also read the code in the portable copy's `source` folder and build it yourself with `cargo build --release`. Your programs will not be identical to the released ones, because each build records its time, an ID and folder paths.

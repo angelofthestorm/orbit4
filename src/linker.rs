@@ -320,7 +320,6 @@ fn unhook(m: &mut Module) {
         }
     }
 }
-
 pub const UNRESOLVED: u32 = 0x4000_0000;
 fn hook(m: &mut Module) -> Result<(), String> {
     let gate = m.base + m.size;

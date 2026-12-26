@@ -13,11 +13,12 @@ pub(crate) struct Inst { f: F, op: u16, w: u32, x: u32, lit: u32, at: u32, next:
 pub struct Program { pub base: u64, code: Vec<u32>, insts: Vec<Inst>, index: Vec<u32> }
 
 impl Program {
-    pub unsafe fn load(base: u64) -> Option<Program> {
+    pub unsafe fn load(base: u64) -> Option<Program> { Program::decode(base, true) }
+    unsafe fn decode(base: u64, guest: bool) -> Option<Program> {
         let mut p = Program { base, code: vec![], insts: vec![], index: vec![] };
         let (mut i, mut far) = (0u32, 0u32);
         loop {
-            if i > 1 << 16 || !mem::readable(base + i as u64 * 4, 12) { return None; }
+            if i > 1 << 16 || guest && !mem::readable(base + i as u64 * 4, 12) { return None; }
             let rd = |n: u32| *((base + n as u64 * 4) as *const u32);
             let w = rd(i);
             let (f, op, mut len) = match w >> 23 {
@@ -51,8 +52,15 @@ impl Program {
     pub fn calls(&self) -> Option<usize> { self.insts.iter().find(|n| n.f == F::Sop1 && n.op == 33).map(|n| (n.w & 255) as usize) }
     pub fn is(&self, code: &[u32]) -> bool { self.code == code }
     pub fn work(&self) -> usize { if self.insts.iter().any(|n| n.f == F::Sopp && matches!(n.op, 2 | 4..=9) && n.w & 0x8000 != 0) { 1 << 20 } else { self.insts.len() } }
+    pub fn meets(&self) -> bool { self.insts.iter().any(|n| n.f == F::Sopp && n.op == 10) }
+    pub fn stores_pictures(&self) -> bool { self.insts.iter().any(|n| n.f == F::Mimg && matches!(n.op, 8 | 9 | 15..=31)) }
     pub fn stores(&self) -> bool { self.insts.iter().any(|n| match n.f { F::Mtbuf => n.op >= 4, F::Mubuf => matches!(n.op, 4..=7 | 24..=31 | 48..=59), F::Mimg => matches!(n.op, 8 | 9), _ => false }) }
     pub unsafe fn current(&self) -> bool { mem::readable(self.base, self.code.len() as u64 * 4) && std::slice::from_raw_parts(self.base as *const u32, self.code.len()) == self.code }
+}
+pub fn plain() -> Arc<Program> {
+    static CODE: [u32; 8] = [0xf800_180f, 0, 0xbf81_0000, 0xbf81_0000, 0xbf81_0000, 0xbf81_0000, 0xbf81_0000, 0xbf81_0000];
+    static MADE: std::sync::OnceLock<Arc<Program>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| Arc::new(unsafe { Program::decode(CODE.as_ptr() as u64, false) }.unwrap())).clone()
 }
 static CACHE: Mutex<Option<Quick<u64, (Arc<Program>, (u64, u64))>>> = Mutex::new(None);
 pub type Quick<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Hash>>;
@@ -91,18 +99,27 @@ pub fn program(at: u64) -> Option<Arc<Program>> {
     Some(p)
 }
 
-pub struct Guest { ok: Vec<(u64, u64)>, wok: Vec<(u64, u64)>, pub blocks: Vec<(u64, [u32; 16])>, pub decoded: bool, needed: Vec<(u64, u64)>, gen: u64 }
+pub static STORED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+pub struct Guest { ok: Vec<(u64, u64)>, wok: Vec<(u64, u64)>, pub blocks: Vec<(u64, [u32; 16])>, pub decoded: bool, needed: Vec<(u64, u64)>, told: Vec<(u64, u64)>, gen: u64,
+    pub quiet: bool }
 impl Guest {
-    pub fn new() -> Guest { Guest { ok: vec![], wok: vec![], blocks: vec![(0, [0; 16]); 512], decoded: false, needed: vec![], gen: 0 } }
+    pub fn new() -> Guest { Guest { ok: vec![], wok: vec![], blocks: vec![(0, [0; 16]); 512], decoded: false, needed: vec![], told: vec![], gen: 0, quiet: false } }
     pub fn reset(&mut self) { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.gen = 0; self.forget(); }
     fn forget(&mut self) { if std::mem::take(&mut self.decoded) { for b in &mut self.blocks { b.0 = 0; } } }
     pub fn begin(&mut self, dispatch: u64) {
-        if self.gen != dispatch { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.gen = dispatch; }
+        if self.gen != dispatch { self.ok.clear(); self.wok.clear(); self.needed.clear(); self.told.clear(); self.gen = dispatch; }
         self.forget();
     }
-    fn need(&mut self, a: u64, n: u64) {
+    pub fn touched(&self) -> &[(u64, u64)] { &self.ok }
+    fn stores(&mut self, a: u64, n: u64) {
+        if self.gen == 0 || n == 0 || self.told.contains(&(a, n)) { return; }
+        self.told.push((a, n));
+        let mut g = STORED.lock().unwrap();
+        if !g.contains(&(a, n)) { g.push((a, n)); }
+    }
+    fn need(&mut self, a: u64, n: u64, img: Option<&Image>) {
         if self.needed.iter().any(|r| a >= r.0 && a + n <= r.1) { return; }
-        crate::raster::needs(a, n);
+        crate::raster::needs(a, n, img);
         self.needed.push((a, a + n));
     }
     #[inline]
@@ -133,7 +150,8 @@ impl Inputs<'_> {
         if flat { (v(0), 0.0, 0.0) } else { (v(0), v(1) - v(0), v(2) - v(0)) }
     }
 }
-pub struct Wave { pub s: [u32; 130], pub v: Vec<Lanes>, scc: bool, pub out: Vec<[Lanes; 4]>, pub written: [u64; 64], pub tri: Lanes, pub one_tri: bool, pub guest: Guest, last: (u64, usize), pub ring: Option<Box<Ring>>, lds: Vec<u32> }
+pub struct Wave { pub s: [u32; 130], pub v: Vec<Lanes>, pub scc: bool, pub out: Vec<[Lanes; 4]>, pub written: [u64; 64], pub tri: Lanes, pub one_tri: bool, pub guest: Guest, last: (u64, usize), pub ring: Option<Box<Ring>>, lds: Vec<u32>,
+    pub stops: bool, pub paused: Option<usize> }
 #[derive(Default)]
 pub struct Ring { pub stage: u32, pub es: Vec<Lanes>, pub gs: Vec<Lanes>, pub most: usize, pub made: Vec<u32>, pub cuts: Vec<(usize, u32)>, pub list: Vec<(usize, usize)> }
 impl Ring {
@@ -171,7 +189,7 @@ const M0: usize = 124;
 #[inline(always)] fn fl(v: u32) -> f32 { f32::from_bits(v) }
 
 impl Wave {
-    pub fn new() -> Wave { Wave { s: [0; 130], v: vec![[0; 64]; 256], scc: false, out: vec![[[0; 64]; 4]; 64], written: [0; 64], tri: [0; 64], one_tri: true, guest: Guest::new(), last: (0, 0x1fff), ring: None, lds: vec![] } }
+    pub fn new() -> Wave { Wave { s: [0; 130], v: vec![[0; 64]; 256], scc: false, out: vec![[[0; 64]; 4]; 64], written: [0; 64], tri: [0; 64], one_tri: true, guest: Guest::new(), last: (0, 0x1fff), ring: None, lds: vec![], stops: false, paused: None } }
     pub fn start(&mut self, exec: u64) { self.written = [0; 64]; self.scc = false; self.set64(EXEC, exec); }
     fn set64(&mut self, r: usize, v: u64) { self.s[r] = v as u32; self.s[r + 1] = (v >> 32) as u32; }
     #[inline(always)]
@@ -216,7 +234,7 @@ impl Wave {
     }
     pub unsafe fn run(&mut self, main: &Arc<Program>, inp: &Inputs) -> bool {
         let mut p = main.clone();
-        let mut i = 0usize;
+        let mut i = self.paused.take().unwrap_or(0);
         if PROFILE { self.last = (std::arch::x86_64::_rdtsc(), 0x1fff); }
         let tr = TRACE_LANE.with(|t| t.get());
         let mut snap: Option<([u32; 130], Vec<u32>, String)> = None;
@@ -253,6 +271,7 @@ impl Wave {
                 F::Interp => self.interp(n.op, w, inp),
                 F::Sopp => match n.op {
                     1 => return true,
+                    10 if self.stops => { self.paused = Some(i); return true; }
                     2 | 4..=9 => {
                         let take = match n.op { 2 => true, 4 => !self.scc, 5 => self.scc, 6 => self.get64(VCC) == 0, 7 => self.get64(VCC) != 0, 8 => self.get64(EXEC) == 0, _ => self.get64(EXEC) != 0 };
                         if take {
@@ -290,6 +309,7 @@ impl Wave {
                     let t = (w >> 4 & 63) as usize;
                     let r = [x & 255, x >> 8 & 255, x >> 16 & 255, x >> 24].map(|r| r as usize);
                     let e = self.get64(EXEC);
+                    if w & 15 == 0 && t == 9 && w >> 12 & 1 == 1 { self.written[9] = e; }
                     if w & 15 != 0 {
                         for k in 0..4 { if w >> k & 1 == 1 { self.out[t][k] = self.v[if w >> 10 & 1 == 1 { r[k / 2] } else { r[k] }]; } else { self.out[t][k] = [0; 64]; } }
                         if w >> 10 & 1 == 1 { for k in 0..4 { for l in 0..64 { let v = self.out[t][k][l]; self.out[t][k][l] = if k % 2 == 0 { v & 0xffff } else { v >> 16 }; } } }
@@ -534,6 +554,7 @@ impl Wave {
             let (stride, records) = (self.s[base + 1] >> 16 & 0x3fff, self.s[base + 2] as u64);
             (self.get64(base) & 0xfff_ffff_ffff, records * stride.max(1) as u64)
         };
+        if !self.guest.quiet && crate::raster::card::newer(at + off, n as u64 * 4) { crate::raster::card::settle(at + off, n as u64 * 4); }
         let whole = self.guest.ok(at + off, n as u64 * 4) && off + n as u64 * 4 <= limit;
         for i in 0..n.min(128 - d) {
             let o = off + i as u64 * 4;
@@ -561,6 +582,14 @@ impl Wave {
         let (o0, o1) = ((w & 255) as usize, (w >> 8 & 255) as usize);
         let exec = self.get64(EXEC);
         if self.lds.is_empty() { self.lds = vec![0; 16384]; }
+        if op == 53 {
+            let (how, from) = (o0 | o1 << 8, self.v[addr]);
+            for l in (0..64).filter(|l| exec >> l & 1 == 1) {
+                let s = if how >> 15 & 1 == 1 { l & !3 | how >> ((l & 3) * 2) & 3 } else { let i = l & 31; l & 32 | ((i & how & 31 | how >> 5 & 31) ^ how >> 10 & 31) };
+                self.v[dst][l] = if exec >> s & 1 == 1 { from[s] } else { 0 };
+            }
+            return;
+        }
         let (words, places, unit) = match op {
             13 | 54 => (1, 1, 1), 14 | 55 => (1, 2, 4), 15 | 56 => (1, 2, 256),
             77 | 118 => (2, 1, 1), 78 | 119 => (2, 2, 8), 79 | 120 => (2, 2, 512),
@@ -601,7 +630,8 @@ impl Wave {
         let fixed = (w & 0xfff) as u64 + self.ssrc(x >> 24, 0) as u64;
         let (addr, data, exec) = ((x & 255) as usize, (x >> 8 & 255) as usize, self.get64(EXEC));
         let total = if stride == 0 { records } else { records * stride };
-        self.guest.need(base, total.min(1 << 28));
+        self.guest.need(base, total.min(1 << 28), None);
+        self.guest.stores(base, total);
         for l in (0..64).filter(|l| exec >> l & 1 == 1) {
             let idx = if idxen { self.v[addr][l] as u64 } else { 0 };
             let o = fixed + if offen { self.v[(addr + idxen as usize) & 255][l] as u64 } else { 0 } + idx * stride;
@@ -655,7 +685,8 @@ impl Wave {
         let each = if formatted { texture::size(dfmt) } else { texture::size(dfmt) * count as u64 };
         if each == 0 { note(format!("buffer format {dfmt} is not supported")); return; }
         let total = if stride == 0 { records } else { records * stride };
-        self.guest.need(base, total.min(1 << 28));
+        self.guest.need(base, total.min(1 << 28), None);
+        if writes { self.guest.stores(base, total); }
         let whole = total > 0 && self.guest.ok(base, total);
         let wwhole = writes && whole && self.guest.writable(base, total);
         let formatted = formatted && !(writes && dfmt == 4 && matches!(nfmt, 4 | 5 | 7));
@@ -689,7 +720,7 @@ impl Wave {
         t[..4].copy_from_slice(&self.s[r..r + 4]);
         if w >> 15 & 1 == 0 && r + 8 <= 128 { t[4..].copy_from_slice(&self.s[r + 4..r + 8]); }
         let img = Image::new(&t);
-        if img.base != 0 { self.guest.need(img.base, img.pitch.max(img.w) as u64 * img.h.max(1) as u64 * texture::size(img.dfmt).max(1) * if img.kind == 11 { 6 } else { img.depth.max(1) as u64 } * 2); }
+        if img.base != 0 { self.guest.need(img.base, img.pitch.max(img.w) as u64 * img.h.max(1) as u64 * texture::size(img.dfmt).max(1) * if img.kind == 11 { 6 } else { 1 } * img.depth.max(1) as u64 * 2, Some(&img)); }
         let (dmask, data) = (w >> 8 & 15, (x >> 8 & 255) as usize);
         let mut a = (x & 255) as usize;
         let exec = self.get64(EXEC);
@@ -698,12 +729,13 @@ impl Wave {
         if texture::macro_tiled(img.tiling) && img.base != 0 { note(format!("texture layout {} is only approximated ({}x{} format {})", img.tiling, img.w, img.h, img.dfmt)); }
         match op {
             0 | 1 => {
-                let array = matches!(img.kind, 11 | 13);
+                let array = matches!(img.kind, 10 | 11 | 13);
                 let mut held: Option<(u32, u32, Level)> = None;
                 for l in 0..64 {
                     if exec >> l & 1 == 0 { continue; }
                     let g = |k: usize| self.v[(a + k) & 255][l];
                     let layer = if array { g(2) } else { 0 };
+                    if img.kind == 10 && layer >= img.depth { continue; }
                     let mip = if op == 1 { g(if array { 3 } else { 2 }) } else { 0 };
                     let (px, py) = (g(0), if img.kind == 8 { 0 } else { g(1) });
                     let (mip, lay) = (img.first + mip, img.layer + layer);
@@ -714,12 +746,13 @@ impl Wave {
                 }
             }
             8 | 9 => {
-                let array = matches!(img.kind, 11 | 13);
+                let array = matches!(img.kind, 10 | 11 | 13);
                 let mut held: Option<(u32, u32, Level)> = None;
                 for l in 0..64 {
                     if exec >> l & 1 == 0 { continue; }
                     let g = |k: usize| self.v[(a + k) & 255][l];
                     let layer = if array { g(2) } else { 0 };
+                    if img.kind == 10 && layer >= img.depth { continue; }
                     let mip = if op == 9 { g(if array { 3 } else { 2 }) } else { 0 };
                     let (px, py) = (g(0), if img.kind == 8 { 0 } else { g(1) });
                     let (mip, lay) = (img.first + mip, img.layer + layer);
@@ -797,6 +830,7 @@ impl Wave {
                         if lod.is_nan() { lod = 0.0; }
                         let mip = img.first + if s.mips { (lod + 0.5) as u32 } else { 0 };
                         let lay = img.layer + if third { (fl(layer[l]) * if img.kind == 10 { img.depth as f32 } else { 1.0 } + if img.kind == 10 { 0.0 } else { 0.5 }).max(0.0) as u32 } else { 0 };
+                        let lay = if img.kind == 11 { let f = lay - img.layer; (img.layer + f / 8) * 6 + f % 8 } else { lay };
                         if !matches!(&held, Some(h) if h.0 == mip && h.1 == lay) { held = Some((mip, lay, Level::new(&mut self.guest, &img, mip, lay))); }
                         let lv = &held.as_ref().unwrap().2;
                         let (mut fu, mut fv) = (fl(u[l]) - cube, fl(v[l]) - cube);

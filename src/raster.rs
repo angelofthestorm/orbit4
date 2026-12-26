@@ -65,7 +65,7 @@ impl Target {
         if texture::macro_tiled(tiling) { gcn::note(format!("render target layout {tiling} is only approximated ({pitch}x{h} format {dfmt})")); }
         let layer = (r(3) & 0x7ff) as u64;
         let base = ((r(0) as u64) << 8) + layer * pitch * h * bytes;
-        if !mem::writable(base, pitch * h * bytes) { gcn::note(format!("render target {base:#x} ({pitch}x{h} format {dfmt}) is not in memory")); return None; }
+        if !mem::writable(base, pitch * texture::padded(tiling, bytes, h) * bytes) { gcn::note(format!("render target {base:#x} ({pitch}x{h} format {dfmt}) is not in memory")); return None; }
         let order = match (info >> 11 & 3, dfmt) {
             (0, _) => [0, 1, 2, 3],
             (s, 1 | 2 | 4) => [s as usize; 4],
@@ -94,6 +94,7 @@ unsafe fn fast_clear(reg: &dyn Fn(u32) -> u32, slot: u32) {
     let cmask = (r(7) as u64) << 8;
     let len = ((r(8) & 0x3fff) as u64 + 1) * 128;
     if !mem::readable(cmask, len) { return; }
+    if card::newer(cmask, len) { card::bring(cmask, len); }
     let (newest, now) = mem::changes(cmask, len, false);
     {
         let mut seen = SEEN.lock().unwrap();
@@ -166,7 +167,7 @@ fn depth_state(reg: &dyn Fn(u32) -> u32) -> Option<Depth> {
     Some(Depth {
         base: (reg(0xa014) as u64) << 8, sbase: (reg(0xa015) as u64) << 8, w: ((size & 0x7ff) as i32 + 1) * 8, h: ((size >> 11 & 0x7ff) as i32 + 1) * 8,
         func: if ztest { ctl >> 4 & 7 } else { 7 }, write: ztest && ctl >> 2 & 1 == 1, clear,
-        late: reg(0xa203) >> 6 & 1 == 1,
+        late: reg(0xa203) & 0x41 != 0,
         stencil, sclear,
     })
 }
@@ -178,6 +179,7 @@ unsafe fn fast_depth_clear(reg: &dyn Fn(u32) -> u32) {
     let (w, h) = ((size & 0x7ff) + 1, (size >> 11 & 0x7ff) + 1);
     let len = (w * h) as u64 * 4;
     if !mem::readable(table, len) { return; }
+    if card::newer(table, len) { card::bring(table, len); }
     let newest = mem::changes(table, len, false);
     {
         let mut seen = SEEN.lock().unwrap();
@@ -193,8 +195,15 @@ unsafe fn fast_depth_clear(reg: &dyn Fn(u32) -> u32) {
     clear_depth(&Depth { base, sbase: 0, w: w as i32 * 8, h: h as i32 * 8, func: 7, write: false, clear: Some(z), late: false, stencil: None, sclear: stencil });
 }
 pub static WROTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SEEN: Mutex<std::collections::BTreeMap<u64, (u64, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+unsafe fn plane_in(at: u64, len: u64, fill: impl FnOnce()) {
+    let mut seen = SEEN.lock().unwrap();
+    let s = seen.entry(at).or_insert((0, 0));
+    if s.1 != 0 && mem::changes(at, len, false).0 > s.1 { return; }
+    fill();
+    s.1 = mem::changes(at, len, false).1;
+}
 unsafe fn plain_depth_clear(reg: &dyn Fn(u32) -> u32) {
-    static SEEN: Mutex<std::collections::BTreeMap<u64, (u64, u32)>> = Mutex::new(std::collections::BTreeMap::new());
     let (info, sinfo, size, base) = (reg(0xa010), reg(0xa011), reg(0xa016), (reg(0xa014) as u64) << 8);
     if base == 0 { return; }
     let (w, h) = (((size & 0x7ff) + 1) * 8, ((size >> 11 & 0x7ff) + 1) * 8);
@@ -267,6 +276,7 @@ struct Draw<'a> {
     ps: Option<Arc<Program>>, user: Vec<u32>, ena: u32, addr: u32, clip: [i32; 4], formats: u32, constant: [f32; 4], reg: std::marker::PhantomData<&'a ()>,
     depth: Option<Depth>, zbuf: Option<Arc<DepthBuf>>,
     layer: u32,
+    zout: bool,
 }
 
 unsafe fn resolve(reg: &dyn Fn(u32) -> u32) {
@@ -284,12 +294,14 @@ unsafe fn resolve(reg: &dyn Fn(u32) -> u32) {
 }
 static FETCHING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAZY: Mutex<(bool, Vec<(u64, u64)>)> = Mutex::new((false, Vec::new()));
-pub fn needs(at: u64, n: u64) {
+pub fn needs(at: u64, n: u64, img: Option<&texture::Image>) {
     if at == 0 || n == 0 { return; }
+    if card::newer(at, n) { unsafe { card::bring(at, n); } }
     let mut g = LAZY.lock().unwrap();
     if !g.0 || g.1.iter().any(|&(a, m)| a <= at && at + n <= a + m) { return; }
     let began = std::time::Instant::now();
-    unsafe { card::settle(at, n); }
+    if let Some(img) = img { unsafe { card::depth_in(img); } }
+    unsafe { card::bring(at, n); }
     FETCHING.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     g.1.push((at, n));
 }
@@ -297,6 +309,19 @@ static FILLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 unsafe fn fills(p: &gcn::Program, user: &[u32], groups: [usize; 3]) -> Option<(u64, u64, [u32; 2])> {
     const CODE: [u32; 19] = [0xbeeb03ff, 0xd, 0x936ac00c, 0xc2060900, 0x4a00006a, 0xbf8c007f, 0x7da8000c, 0xbf88000a, 0xc2040901, 0xbf8c007f, 0x36020008,
         0xe0002000, 0x80000101, 0xd1a80000, 0x00020006, 0xbf8c0f70, 0xe0102000, 0x80010100, 0xbf810000];
+    const SAME: [u32; 16] = [0xbeeb03ff, 0xb, 0x936ac008, 0xc2040500, 0x4a00006a, 0xbf8c007f, 0x7da80008, 0xbf880007, 0xc2020501, 0xbf8c007f, 0x7e020204, 0xd1a80004, 0x00020002,
+        0xe0102000, 0x80000100, 0xbf810000];
+    const ALL: [u32; 13] = [0xbeeb03ff, 0x9, 0xc2020500, 0x8f6a8608, 0xd2ba0000, 0x0401006a, 0xbf8c007f, 0x7e020204, 0xd1a80004, 0x00020002, 0xe0102000, 0x80000100, 0xbf810000];
+    let all = p.is(&ALL);
+    if user.len() == 8 && groups[1] == 1 && groups[2] == 1 && (all || p.is(&SAME)) {
+        let v = &user[..4];
+        if v[1] >> 16 != 4 || v[3] >> 15 & 15 != 4 || !matches!(v[3] >> 12 & 7, 4 | 5 | 7) || v[3] & 7 != 4 || v[3] >> 21 & 7 != 0 { return None; }
+        let (to, room, k) = (v[0] as u64 | (v[1] as u64 & 0xfff) << 32, v[2], user[4] as u64 | (user[5] as u64 & 0xfff) << 32);
+        if !mem::readable(k, 8) || card::newer(k, 8) { return None; }
+        let (count, with) = if all { (u32::MAX, *(k as *const u32)) } else { (*(k as *const u32), *((k + 4) as *const u32)) };
+        let n = (count as u64).min(room as u64).min(groups[0] as u64 * 64);
+        return (n > 0).then_some((to, n * 4, [with; 2]));
+    }
     if user.len() != 12 || groups[1] != 1 || groups[2] != 1 || !p.is(&CODE) { return None; }
     let plain = |v: &[u32]| (v[1] >> 16 == 4 && v[3] >> 15 & 15 == 4 && matches!(v[3] >> 12 & 7, 4 | 5 | 7) && v[3] & 7 == 4 && v[3] >> 21 & 7 == 0).then_some((v[0] as u64 | (v[1] as u64 & 0xfff) << 32, v[2]));
     let ((from, have), (to, room)) = (plain(&user[..4])?, plain(&user[4..8])?);
@@ -310,8 +335,10 @@ unsafe fn fills(p: &gcn::Program, user: &[u32], groups: [usize; 3]) -> Option<(u
     let n = (count as u64).min(room as u64).min(groups[0] as u64 * 64);
     (n > 0).then_some((to, n * 4, v))
 }
-pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) {
-    let Some(p) = gcn::program(cs) else { skip(cs, "compute shader cannot be read"); return };
+pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) { run(reg, cs, groups, None); }
+pub unsafe fn dispatch_from(reg: &dyn Fn(u32) -> u32, cs: u64, at: u64) -> bool { run(reg, cs, [1; 3], Some(at)) }
+unsafe fn run(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3], indirect: Option<u64>) -> bool {
+    let Some(p) = gcn::program(cs) else { if indirect.is_none() { skip(cs, "compute shader cannot be read"); } return false };
     let size = [0x2e07, 0x2e08, 0x2e09].map(|r| (reg(r) & 0xffff).max(1) as usize);
     let rsrc2 = reg(0x2e13);
     let nuser = (rsrc2 >> 1 & 31).min(16) as usize;
@@ -322,11 +349,11 @@ pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) {
     let waves = threads.div_ceil(64);
     let g = groups.map(|n| n as usize);
     let total = g[0] * g[1] * g[2];
-    if total == 0 || total > 1 << 22 || threads > 1024 { skip(cs, &format!("compute size {g:?} x {size:?}")); return; }
-    if let Some((at, n, v)) = fills(&p, &user, g) { if card::fill(at, n, v) {
+    if total == 0 || total > 1 << 22 || threads > 1024 { skip(cs, &format!("compute size {g:?} x {size:?}")); return false; }
+    if let Some((at, n, v)) = fills(&p, &user, g).filter(|_| indirect.is_none()) { if card::fill(at, n, v) {
         FILLED.fetch_add(1, Relaxed);
         WROTE.fetch_add(1, Relaxed);
-        return;
+        return true;
     } }
     static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let gen = DISPATCHES.fetch_add(1, Relaxed);
@@ -334,20 +361,26 @@ pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) {
     struct Time(u64, std::time::Instant);
     impl Drop for Time { fn drop(&mut self) { let mut g = COMPUTE.lock().unwrap(); let e = g.entry(self.0).or_default(); e.0 += self.1.elapsed().as_nanos() as u64; e.1 += 1; } }
     let _time = Time(cs, began);
-    let did = card::compute(&card::Work { program: &p, cs, user: &user, size, groups: g, ids: tg.map(|t| t == 1), tgsize });
-    if did == card::Did::All { WROTE.fetch_add(1, Relaxed); return; }
+    let did = card::compute(&card::Work { program: &p, cs, user: &user, size, groups: g, ids: tg.map(|t| t == 1), tgsize, indirect, shared: (rsrc2 >> 15 & 0x1ff) * 128 });
+    if did == card::Did::All { WROTE.fetch_add(1, Relaxed); return true; }
+    if indirect.is_some() { return false; }
     LAZY.lock().unwrap().0 = true;
     LAZY.lock().unwrap().1.clear();
-    card::tick();
     struct Done;
     impl Drop for Done { fn drop(&mut self) { LAZY.lock().unwrap().0 = false; } }
     let _done = Done;
+    struct Ran(u64, usize, std::time::Instant);
+    impl Drop for Ran { fn drop(&mut self) { let mut g = ON_CPU.lock().unwrap(); let e = g.entry(self.0).or_default(); e.0 += self.2.elapsed().as_nanos() as u64; e.1 += 1; e.2 += self.1 as u64; } }
+    let _ran = Ran(cs, total * threads, std::time::Instant::now());
     let failed = std::sync::atomic::AtomicBool::new(false);
     let none = Inputs { tris: &[], params: &[], stride: 0, map: &[] };
     let (p, user) = (&p, &user);
+    gcn::STORED.lock().unwrap().clear();
     each(total, total > 3 && total * waves * p.work() > 2000, &|n| WAVE.with(|w| {
         let w = &mut *w.borrow_mut();
         let id = [n % g[0], n / g[0] % g[1], n / (g[0] * g[1])];
+        w.stops = waves > 1 && p.meets();
+        let mut parked = vec![];
         for wave in 0..waves {
             w.guest.begin(gen);
             w.s = [0; 130];
@@ -365,12 +398,23 @@ pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) {
             }
             w.start(if lanes == 64 { !0 } else { (1u64 << lanes) - 1 });
             if !w.run(p, &none) { failed.store(true, Relaxed); }
+            if let Some(at) = w.paused.take() { parked.push((at, w.s, w.scc, w.v.clone())); }
         }
+        while !parked.is_empty() {
+            for (at, s, scc, v) in std::mem::take(&mut parked) {
+                (w.paused, w.s, w.scc, w.v) = (Some(at), s, scc, v);
+                if !w.run(p, &none) { failed.store(true, Relaxed); }
+                if let Some(at) = w.paused.take() { parked.push((at, w.s, w.scc, w.v.clone())); }
+            }
+        }
+        w.stops = false;
     }));
     if failed.load(Relaxed) { skip(cs, "compute shader failed"); }
     WROTE.fetch_add(1, Relaxed);
-    card::tick();
+    let to = std::mem::take(&mut *gcn::STORED.lock().unwrap());
+    if p.stores_pictures() || to.len() > 32 || to.iter().any(|t| t.1 > 1 << 24) { card::tick(); } else { card::touched_all(&to); }
     if did == card::Did::Compare { drop(_done); card::compare_compute(cs); }
+    true
 }
 pub static SKIPPED: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
 fn skip(ps: u64, why: &str) { *SKIPPED.lock().unwrap().entry(format!("ps {ps:#x}: {why}")).or_default() += 1; }
@@ -411,7 +455,8 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, index: Option<(u6
         return;
     }
     let Some(vp) = gcn::program(vs) else { gcn::note(format!("vertex shader {vs:#x} cannot be read")); return };
-    let Some(pp) = gcn::program(ps) else { gcn::note(format!("pixel shader {ps:#x} cannot be read")); return };
+    let bare = ps == 0;
+    let Some(pp) = (if bare { Some(gcn::plain()) } else { gcn::program(ps) }) else { gcn::note(format!("pixel shader {ps:#x} cannot be read")); return };
 
     let whole = depth.map_or([0, 0], |z| [z.w, z.h]);
     let mut clip = [0, 0, targets.iter().map(|t| t.w).min().unwrap_or(whole[0]), targets.iter().map(|t| t.h).min().unwrap_or(whole[1])];
@@ -433,8 +478,13 @@ pub unsafe fn draw(reg: &dyn Fn(u32) -> u32, vs: u64, ps: u64, index: Option<(u6
     let mut d = Draw {
         tris: vec![], corners: vec![], params: vec![], stride, targets, ps: Some(pp), user: user(0x2c0c, reg(0x2c0b)), ena: reg(0xa1b3), addr: reg(0xa1b4), clip, formats: reg(0xa1c5),
         map: (0..32).map(|i| { let c = reg(0xa191 + i); (if c & 0x20 != 0 || (c & 31) > used { -1 } else { (c & 31) as i32 }, c >> 8 & 3, c >> 10 & 1 == 1) }).collect(),
-        constant: std::array::from_fn(|i| f32::from_bits(reg(0xa105 + i as u32))), reg: std::marker::PhantomData, depth, zbuf: None, layer: 0,
+        constant: std::array::from_fn(|i| f32::from_bits(reg(0xa105 + i as u32))), reg: std::marker::PhantomData, depth, zbuf: None, layer: 0, zout: reg(0xa203) & 1 == 1,
     };
+    if bare {
+        (d.ena, d.addr, d.formats) = (0, 0, 9);
+        d.user.clear();
+        for t in &mut d.targets { t.mask = 0; }
+    }
     if staged {
         let code = |at: u32| gcn::program((reg(at) as u64) << 8 | (reg(at + 1) as u64 & 0xff) << 40);
         let (Some(es), Some(gs)) = (code(0x2cc8), code(0x2c88)) else { skip(ps, "geometry programs cannot be read"); return };
@@ -566,6 +616,7 @@ unsafe fn finish(d: &mut Draw, ps: u64, began: std::time::Instant) {
     *e = (e.0 + began.elapsed().as_nanos() as u64, e.1 + 1, e.2 + busy.len() as u64);
 }
 static PARTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static ON_CPU: Mutex<std::collections::BTreeMap<u64, (u64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 static COMPUTE: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 static SPENT: Mutex<std::collections::BTreeMap<u64, (u64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 pub static WORST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -586,6 +637,9 @@ pub fn report(frames: u64, over: std::time::Duration) {
     crate::log!("   compute shaders waited {:.2} ms for pictures, {} plain fills", ms(FETCHING.swap(0, Relaxed)), FILLED.swap(0, Relaxed));
     for (cs, (ns, n)) in c.iter().take(4) { crate::log!("   compute shader {cs:#x}: {:.2} ms, {:.1} dispatches per frame", ms(*ns), *n as f64 / frames as f64); }
     crate::log!("   of which vertices {:.2} ms, triangles {:.2} ms", ms(PARTS[0].swap(0, Relaxed)), ms(PARTS[1].swap(0, Relaxed)));
+    let mut o: Vec<_> = std::mem::take(&mut *ON_CPU.lock().unwrap()).into_iter().collect();
+    o.sort_by_key(|e| std::cmp::Reverse(e.1.0));
+    if !o.is_empty() { crate::log!("   on the processor: {}", o.iter().take(12).map(|(cs, (ns, n, t))| format!("{:x} {:.2} ms, {:.1} x {} threads", cs, ms(*ns), *n as f64 / frames as f64, t / n)).collect::<Vec<_>>().join("; ")); }
     card::report(frames);
     if gcn::PROFILE { gcn::costs(); }
 }
@@ -893,11 +947,11 @@ unsafe fn shade(d: &Draw, w: &mut Wave, b: &mut Batch) {
     if !ok { return; }
     if let (Some(z), Some(zb)) = (&d.depth, &d.zbuf) {
         if z.late && (z.write || z.stencil.is_some()) {
-            let mut kept = cover & (0..8).fold(0, |m, i| m | w.written[i]);
+            let mut kept = cover & (0..10).fold(0, |m, i| m | w.written[i]);
             while kept != 0 {
                 let l = kept.trailing_zeros() as usize;
                 kept &= kept - 1;
-                if z.write { if let Some(p) = zb.at(b.x[l], b.y[l]) { *p = b.z[l].clamp(0.0, 1.0); } }
+                if z.write { if let Some(p) = zb.at(b.x[l], b.y[l]) { *p = if d.zout && w.written[8] >> l & 1 == 1 { f32::from_bits(w.out[8][0][l]) } else { b.z[l] }.clamp(0.0, 1.0); } }
                 if let (Some(s), Some(q)) = (&z.stencil, zb.st(b.x[l], b.y[l])) { *q = s.apply(s.pass, *q); }
             }
         }

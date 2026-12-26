@@ -247,18 +247,30 @@ fn covered(a: u64, len: u64, prot: u32) -> bool {
 pub unsafe fn copy_out(from: u64, to: *mut u8, n: usize) -> bool {
     crate::win::ReadProcessMemory(crate::win::GetCurrentProcess(), from as _, to as _, n, std::ptr::null_mut()) != 0
 }
-struct Stamps { chunks: Vec<Option<Box<[u32]>>> }
+struct Stamps { chunks: Vec<Option<Box<[u32]>>>, tops: Vec<u32> }
 const CHUNK_PAGES: usize = (1 << 30) / 4096;
 impl Stamps {
     fn get(&self, page: usize) -> u32 { self.chunks.get(page / CHUNK_PAGES).and_then(|c| c.as_ref()).map_or(0, |c| c[page % CHUNK_PAGES]) }
     fn set(&mut self, page: usize, v: u32) {
         let i = page / CHUNK_PAGES;
         if self.chunks.len() <= i { self.chunks.resize_with(i + 1, || None); }
+        if self.tops.len() <= page / 64 { self.tops.resize((page / 64 + 1).next_multiple_of(1024), 0); }
+        self.tops[page / 64] = self.tops[page / 64].max(v);
         self.chunks[i].get_or_insert_with(|| vec![0u32; CHUNK_PAGES].into_boxed_slice())[page % CHUNK_PAGES] = v;
+    }
+    fn highest(&self, from: usize, to: usize) -> u32 {
+        let (mut p, mut best) = (from, 0);
+        while p < to {
+            let e = (p / 64 * 64 + 64).min(to);
+            let top = self.tops.get(p / 64).copied().unwrap_or(0);
+            if top > best { best = if e - p == 64 { top } else { (p..e).map(|q| self.get(q)).fold(best, u32::max) }; }
+            p = e;
+        }
+        best
     }
     fn is_empty(&self) -> bool { self.chunks.is_empty() }
 }
-static STAMPS: Mutex<(u32, Stamps, Vec<u64>)> = Mutex::new((1, Stamps { chunks: Vec::new() }, Vec::new()));
+static STAMPS: Mutex<(u32, Stamps, Vec<u64>)> = Mutex::new((1, Stamps { chunks: Vec::new(), tops: Vec::new() }, Vec::new()));
 pub fn changes(a: u64, len: u64, inner: bool) -> (u32, u32) {
     let (s, e) = if inner { (up(a, 4096), (a + len) & !4095) } else { (a & !4095, up(a + len, 4096)) };
     let mut g = STAMPS.lock().unwrap();
@@ -267,31 +279,55 @@ pub fn changes(a: u64, len: u64, inner: bool) -> (u32, u32) {
     if e <= s || !in_arena(s, e - s) { return (0, *now); }
     if found.is_empty() { found.resize(1 << 16, 0); }
     let mut fresh = false;
+    let mut room = FEW;
     loop {
-        let (mut n, mut page) = (found.len(), 0u32);
+        let (mut n, mut page) = (room, 0u32);
         if unsafe { GetWriteWatch(1, s as _, (e - s) as usize, found.as_mut_ptr(), &mut n, &mut page) } != 0 { break; }
         if n > 0 && !fresh { fresh = true; *now += 1; }
         for p in &found[..n] { stamps.set(((p - arena()) / 4096) as usize, *now); }
-        if n < found.len() { break; }
+        if n < room { break; }
+        room = found.len();
     }
     let i = ((s - arena()) / 4096) as usize;
-    ((i..i + ((e - s) / 4096) as usize).map(|p| stamps.get(p)).max().unwrap_or(0), *now)
+    (stamps.highest(i, i + ((e - s) / 4096) as usize), *now)
+}
+const FEW: usize = 64;
+pub fn touch(a: u64, len: u64) {
+    static DONE: Mutex<(u64, std::collections::BTreeSet<(u64, u64)>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+    {
+        let (mut d, now) = (DONE.lock().unwrap(), GEN.load(Ordering::Acquire));
+        if d.0 != now || d.1.len() > 4096 { *d = (now, std::collections::BTreeSet::new()); }
+        if !readable(a, len) || !d.1.insert((a, len)) { return; }
+    }
+    let mut p = a;
+    while p < a + len { unsafe { (p as *const u8).read_volatile(); } p = (p & !4095) + 4096; }
 }
 pub fn sweep(a: u64, len: u64) -> bool {
     if in_shared(a) || !in_arena(a, len) { return false; }
     let mut g = STAMPS.lock().unwrap();
     let (now, stamps, found) = &mut *g;
     if found.is_empty() { found.resize(1 << 16, 0); }
-    let (mut n, mut page) = (found.len(), 0u32);
-    if unsafe { GetWriteWatch(1, a as _, len as usize, found.as_mut_ptr(), &mut n, &mut page) } != 0 { return false; }
-    if n > 0 { *now += 1; }
-    for p in &found[..n] { stamps.set(((p - arena()) / 4096) as usize, *now); }
-    n < found.len()
+    let (mut room, mut fresh) = (FEW, false);
+    loop {
+        let (mut n, mut page) = (room, 0u32);
+        if unsafe { GetWriteWatch(1, a as _, len as usize, found.as_mut_ptr(), &mut n, &mut page) } != 0 { return false; }
+        if n > 0 && !fresh { fresh = true; *now += 1; }
+        for p in &found[..n] { stamps.set(((p - arena()) / 4096) as usize, *now); }
+        if n < room { return true; }
+        room = found.len();
+    }
 }
 pub fn newest(a: u64, len: u64) -> (u32, u32) {
     let g = STAMPS.lock().unwrap();
     let i = (((a & !4095) - arena()) / 4096) as usize;
-    ((i..i + ((up(a + len, 4096) - (a & !4095)) / 4096) as usize).map(|p| g.1.get(p)).max().unwrap_or(0), g.0)
+    (g.1.highest(i, i + ((up(a + len, 4096) - (a & !4095)) / 4096) as usize), g.0)
+}
+pub fn newest_inside(a: u64, len: u64) -> (u32, u32) {
+    let (s, e) = (up(a, 4096), (a + len) & !4095);
+    let g = STAMPS.lock().unwrap();
+    if e <= s { return (0, g.0); }
+    let i = ((s - arena()) / 4096) as usize;
+    (g.1.highest(i, i + ((e - s) / 4096) as usize), g.0)
 }
 pub fn changed_since(a: u64, len: u64, since: u32) -> Vec<(u64, u64)> {
     let (s, e) = (a & !4095, up(a + len, 4096));

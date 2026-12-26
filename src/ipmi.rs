@@ -465,6 +465,7 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
                     let (p, n) = (word(list, i * 3), word(list, i * 3 + 1));
                     if service == "SceAutoMounterIpc" && n > 8 { continue; }
                     let n = if service == "SceNpMgrIpc" && word(params, 0) as u32 == 0x24 { n.min(0x100) } else { n };
+                    if service == "ScePlayGo" && word(params, 0) as u32 == 0x3000e && n == 2000 { continue; }
                     if n < 1 << 20 && mem::readable(p, n.max(1)) { std::ptr::write_bytes(p as *mut u8, 0, n as usize); }
                 }
                 let mut verdict = 0;
@@ -590,6 +591,29 @@ pub unsafe fn call(op: u32, kid: u32, result: u64, params: u64, size: u64, from:
                     }
                     let state = word(list, 6);
                     if outs > 2 && mem::readable(state, 4) { (state as *mut u32).write_unaligned(if ready.load(Relaxed) { 3 } else { 1 }); }
+                }
+                if service == "ScePlayGo" && outs >= 1 {
+                    let (p, room) = (word(list, 0), word(list, 1));
+                    let parts = || {
+                        crate::fs::resolve("/app0/sce_sys/playgo-chunk.dat").and_then(|f| std::fs::read(f).ok()).filter(|b| b.len() > 12 && b.starts_with(b"plgo")).map_or(0, |b| u16::from_le_bytes([b[10], b[11]]) as u32)
+                    };
+                    match word(params, 0) as u32 {
+                        0x30000 if mem::readable(p, 4) => (p as *mut u32).write_unaligned(1),
+                        0x3000f if mem::readable(p, 4) => (p as *mut u32).write_unaligned(parts()),
+                        0x30005 if mem::readable(p, 8) => (p as *mut u64).write_unaligned(!0),
+                        0x30008 if room <= 1000 && mem::readable(p, room.max(1)) => std::ptr::write_bytes(p as *mut u8, 3, room as usize),
+                        0x3000e if outs >= 2 => {
+                            let (ask, count) = (word(word(params, 2), 0), word(list, 3));
+                            let most = if mem::readable(ask, 8) { *((ask + 4) as *const u32) } else { 0 };
+                            let n = parts().min(most).min(1000);
+                            if mem::readable(p, n as u64 * 2) && mem::readable(count, 4) {
+                                for i in 0..n { ((p + i as u64 * 2) as *mut u16).write_unaligned(i as u16); }
+                                (count as *mut u32).write_unaligned(n);
+                            }
+                        }
+                        0x3000d if room >= 16 && mem::readable(p, 16) => (p as *mut [u64; 2]).write_unaligned([1 << 30; 2]),
+                        _ => {}
+                    }
                 }
                 if matches!(service.as_str(), "SceDataTransfer" | "SceBackupRestoreUtil") { verdict = 0x8002_0023; }
                 if service == "SceLncService" && word(params, 0) as u32 == 0x30030 { verdict = 0x8094_0004; }

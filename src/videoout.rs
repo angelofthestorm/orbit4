@@ -264,6 +264,17 @@ fn display() {
     }
 }
 
+pub static ROLL: AtomicU64 = AtomicU64::new(0);
+unsafe fn roll(at: u64, n: u64, ten: bool) {
+    static KEPT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    if ROLL.load(Relaxed) == 0 { return; }
+    let mut k = KEPT.lock().unwrap();
+    if let Some((w, v)) = crate::raster::card::glance(at) {
+        for x in [n as u32, gpu::clock() as u32 / 100_000, w as u32, v.len() as u32, ten as u32] { k.extend(x.to_le_bytes()); }
+        for p in v { k.extend(p.to_le_bytes()); }
+    }
+    if ROLL.fetch_sub(1, Relaxed) == 1 { let _ = std::fs::write(crate::shell::file("roll.bin"), &*k); k.clear(); }
+}
 unsafe fn present(at: u64, a: Attr, n: u64) {
     if n % 300 == 0 { if let Some(peek) = std::env::var("ORBIT4_PEEK").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         let t = crate::raster::card::tiling_of(peek).unwrap_or(10);
@@ -285,6 +296,7 @@ unsafe fn present(at: u64, a: Attr, n: u64) {
     let tiling = crate::raster::card::tiling_of(at).unwrap_or(if a.tiling == 0 { 10 } else { 8 });
     let pitch = a.pitch.max(a.w);
     let on_card = std::env::var_os("ORBIT4_TEN_CPU").map_or(true, |_| !ten) && crate::raster::card::present_image(at, a.w, a.h, pitch, tiling, sel, if ten { 9 } else { 10 });
+    if on_card { roll(at, n, ten); }
     if !on_card || crate::window::wanted() {
         crate::raster::card::settle(at, pitch as u64 * a.h as u64 * 4);
         if !mem::readable(at, pitch as u64 * a.h as u64 * 4) { return; }
@@ -302,25 +314,63 @@ unsafe fn present(at: u64, a: Attr, n: u64) {
     }
 }
 
+#[allow(clippy::type_complexity)]
 enum Job { Draw(Vec<((u64, u64), Option<(u64, u64)>)>, Option<(i32, u32, i64)>), Ring(u64, u64) }
-static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
+#[derive(Default)]
+struct Lane { jobs: std::collections::VecDeque<(u64, (u64, Vec<(u64, u32)>), Job)>, pushed: u64, done: u64, stalled: bool }
+static JOBS: Mutex<std::collections::BTreeMap<u64, Lane>> = Mutex::new(std::collections::BTreeMap::new());
+thread_local! { static LANE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+pub fn stalled(on: bool) {
+    if QUEUES.lock().unwrap().is_empty() { return; }
+    if let Some(l) = JOBS.lock().unwrap().get_mut(&LANE.with(|l| l.get())) { l.stalled = on; }
+    JOB_ROOM.notify_all();
+}
 static JOB_READY: std::sync::Condvar = std::sync::Condvar::new();
 static JOB_ROOM: std::sync::Condvar = std::sync::Condvar::new();
+thread_local! { pub static TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) }; }
+pub static HANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const RUN_AHEAD: [&str; 1] = ["CUSA11518"];
+pub fn ahead() -> bool {
+    static AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| std::env::var_os("ORBIT4_ASYNC").is_some() || crate::fs::title().is_some_and(|t| RUN_AHEAD.contains(&t.as_str())))
+}
+unsafe fn handed_with(j: &Job) -> (u64, Vec<(u64, u32)>) {
+    let (now, mut out) = (gpu::clock(), vec![]);
+    let mut q = QUEUES.lock().unwrap();
+    if q.is_empty() { return (now, out); }
+    match j {
+        Job::Draw(l, _) => { drop(q); for (d, _) in l { gpu::waited_for(d.0, d.1, 0, &mut out); } }
+        Job::Ring(id, end) => if let Some(x) = q.get_mut(id.wrapping_sub(1) as usize).filter(|x| x.dwords > 0) {
+            let (ring, dwords, from, end) = (x.ring, x.dwords, x.told, end % x.dwords);
+            x.told = end;
+            drop(q);
+            if end >= from { gpu::waited_for(ring + from * 4, end - from, 0, &mut out); }
+            else { gpu::waited_for(ring + from * 4, dwords - from, 0, &mut out); gpu::waited_for(ring, end, 0, &mut out); }
+        }
+    }
+    (now, out)
+}
 fn queue(j: Job) {
-    static GPU_THREAD: std::sync::Once = std::sync::Once::new();
-    GPU_THREAD.call_once(|| { std::thread::spawn(gpu_thread); std::thread::spawn(watch); });
+    let turn = HANDED.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| { std::thread::spawn(watch); });
+    let id = match &j { Job::Ring(id, _) => *id, _ => 0 };
+    let handed = unsafe { handed_with(&j) };
     let mut q = JOBS.lock().unwrap();
-    while q.len() >= 16 { q = JOB_ROOM.wait(q).unwrap(); }
-    q.push_back(j);
-    let mine = PUSHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    q.entry(id).or_insert_with(|| { std::thread::spawn(move || gpu_thread(id)); Lane::default() });
+    while q[&id].jobs.len() >= 16 { q = JOB_ROOM.wait(q).unwrap(); }
+    let lane = q.get_mut(&id).unwrap();
+    lane.jobs.push_back((turn, handed, j));
+    lane.pushed += 1;
+    let mine = lane.pushed;
     if mine <= 12 && std::env::var_os("ORBIT4_FRAME").is_some() {
-        match q.back() { Some(Job::Draw(l, f)) => {
+        match q[&id].jobs.back() { Some((_, _, Job::Draw(l, f))) => {
             crate::log!("gpu job {mine}: {} buffers {:x?}, flip {f:?}", l.len(), l);
             for &((at, n), _) in l.iter().filter(|x| x.0 .1 <= 0x60) { crate::log!("   {:x?}", (0..n).map(|i| unsafe { r32(at + i * 4) }).collect::<Vec<_>>()); }
-        } Some(Job::Ring(id, end)) => crate::log!("gpu job {mine}: ring {id} to {end:#x}"), None => {} }
+        } Some((_, _, Job::Ring(id, end))) => crate::log!("gpu job {mine}: ring {id} to {end:#x}"), None => {} }
     }
     JOB_READY.notify_all();
-    if std::env::var_os("ORBIT4_ASYNC").is_none() { while DONE.load(std::sync::atomic::Ordering::SeqCst) < mine { q = JOB_ROOM.wait(q).unwrap(); } }
+    if !ahead() { while q[&id].done < mine && !q[&id].stalled { q = JOB_ROOM.wait(q).unwrap(); } }
 }
 fn watch() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -331,19 +381,21 @@ fn watch() {
         still = if n == last { still + 1 } else { 0 };
         last = n;
         if n < 300 || still != 10 { continue; }
-        log!("video: no new picture for ten seconds after flip {n}: {} of {} jobs done, {} waiting, at packet {:#x}", DONE.load(SeqCst), PUSHED.load(SeqCst), JOBS.lock().unwrap().len(), gpu::PACKET.load(SeqCst));
+        log!("video: no new picture for ten seconds after flip {n}: jobs done, handed over and stalled by queue {:?}, at packet {:#x}", JOBS.lock().unwrap().iter().map(|(i, l)| (*i, l.done, l.pushed, l.stalled)).collect::<Vec<_>>(), gpu::PACKET.load(SeqCst));
         crate::threads::report();
         crate::threads::report_running();
     }
 }
-static PUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn gpu_thread() {
+fn gpu_thread(id: u64) {
+    LANE.with(|l| l.set(id));
     crate::heap::keep();
     gpu::MAY_WAIT.with(|w| w.set(true));
     loop {
-        let j = { let mut q = JOBS.lock().unwrap(); loop { if let Some(j) = q.pop_front() { break j; } q = JOB_READY.wait(q).unwrap(); } };
+        let (turn, handed, j) = { let mut q = JOBS.lock().unwrap(); loop { if let Some(j) = q.get_mut(&id).unwrap().jobs.pop_front() { break j; } q = JOB_READY.wait(q).unwrap(); } };
         JOB_ROOM.notify_all();
+        TURN.with(|t| t.set(turn));
+        gpu::DUE.with(|d| d.set(d.get().max(handed.0)));
+        gpu::HANDED_WITH.with(|h| *h.borrow_mut() = handed);
         unsafe {
             match j {
                 Job::Draw(list, flip_to) => {
@@ -353,8 +405,7 @@ fn gpu_thread() {
                 Job::Ring(id, end) => ring(id, end),
             }
         }
-        DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _g = JOBS.lock().unwrap();
+        JOBS.lock().unwrap().get_mut(&id).unwrap().done += 1;
         JOB_ROOM.notify_all();
     }
 }
@@ -388,11 +439,11 @@ unsafe fn event_data(f: &Frame) -> u64 { r64(f.arg(0) + 16) }
 pub fn end_of_pipe() { kernel::fire_events(-14, EOP, EOP); }
 unsafe fn clock_frequency(_: &Frame) -> u64 { 800_000_000 }
 
-struct Queue { ring: u64, dwords: u64, read_ptr: u64, done: u64 }
+struct Queue { ring: u64, dwords: u64, read_ptr: u64, done: u64, told: u64 }
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(vec![]);
 unsafe fn map_compute_queue(f: &Frame) -> u64 {
     let mut q = QUEUES.lock().unwrap();
-    q.push(Queue { ring: f.arg(2), dwords: f.arg(3), read_ptr: f.arg(4), done: 0 });
+    q.push(Queue { ring: f.arg(2), dwords: f.arg(3), read_ptr: f.arg(4), done: 0, told: 0 });
     log!("video: compute queue {} (pipe {}, queue {}) ring {:#x}, {} dwords", q.len(), f.arg(0), f.arg(1), f.arg(2), f.arg(3));
     q.len() as u64
 }
@@ -406,7 +457,7 @@ unsafe fn ring(id: u64, end: u64) {
     };
     if dwords == 0 { return; }
     let end = end % dwords;
-    if end >= from { gpu::run(ring + from * 4, end - from); } else { gpu::run(ring + from * 4, dwords - from); gpu::run(ring, end); }
+    if end >= from { gpu::run_on(id, ring + from * 4, end - from); } else { gpu::run_on(id, ring + from * 4, dwords - from); gpu::run_on(id, ring, end); }
     if let Some(x) = QUEUES.lock().unwrap().get_mut(id as usize - 1) { x.done = end; }
     w32(rp, end as u32);
 }

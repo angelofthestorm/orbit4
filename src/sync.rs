@@ -260,6 +260,7 @@ pub fn open(name: &str, flag: bool) -> R {
         "SceBootStatusFlags" => u64::MAX,
         "SceAvSettingEvf" => !0 << 32,
         "SceSystemStateMgrInfo" => 1 << 32 | 1000,
+        "SceShellCoreUtilAppFocus" | "SceShellCoreUtilCtrlFocus" => crate::fs::title().is_some() as u64,
         _ => 0,
     };
     static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());

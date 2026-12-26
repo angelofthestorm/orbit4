@@ -110,14 +110,17 @@ pub fn linear(tiling: u32) -> bool { matches!(tiling, 8 | 31) }
 pub fn macro_tiled(tiling: u32) -> bool { !linear(tiling) && !matches!(tiling, 5 | 9 | 13 | 19) && !macro2d(tiling) }
 pub fn macro2d(tiling: u32) -> bool { matches!(tiling, 10 | 14) }
 fn bank_height(bytes: u64) -> u64 { (4 / bytes.max(1)).max(1) }
-pub fn macro_size(bytes: u64) -> (u64, u64) { (8 * 8 * 2, 8 * bank_height(bytes) * 16 / 2) }
+fn bank_bits(bytes: u64) -> u64 { if bytes >= 16 { 3 } else { 4 } }
+fn aspect(bytes: u64) -> u64 { match bytes { 0 | 1 => 4, 2..=8 => 2, _ => 1 } }
+pub fn macro_size(bytes: u64) -> (u64, u64) { (8 * 8 * aspect(bytes), (8 * bank_height(bytes) << bank_bits(bytes)) / aspect(bytes)) }
+pub fn padded(tiling: u32, bytes: u64, rows: u64) -> u64 { if linear(tiling) { rows } else if macro2d(tiling) { rows.next_multiple_of(macro_size(bytes).1) } else { rows.next_multiple_of(8) } }
 pub fn fit(tiling: u32, bytes: u64, pitch: u64, rows: u64) -> u32 {
     let (mw, mh) = macro_size(bytes);
     if macro2d(tiling) && (pitch < mw || rows < mh) { if tiling == 10 { 9 } else { 13 } } else { tiling }
 }
 fn macro_offset(tiling: u32, x: u64, y: u64, pitch: u64, bytes: u64) -> u64 {
     let (start, spread) = macro_tile(x, y, pitch, bytes);
-    macro_place(start + offset(if tiling == 10 { 9 } else { 13 }, x & 7, y & 7, 8, bytes), spread)
+    macro_place(start + offset(if tiling == 10 { 9 } else { 13 }, x & 7, y & 7, 8, bytes), spread, bank_bits(bytes))
 }
 #[inline]
 fn macro_tile(x: u64, y: u64, pitch: u64, bytes: u64) -> (u64, u64) {
@@ -125,14 +128,18 @@ fn macro_tile(x: u64, y: u64, pitch: u64, bytes: u64) -> (u64, u64) {
     let (mw, mh) = macro_size(bytes);
     let bh = bank_height(bytes);
     let tile = (y / mh) * pitch.div_ceil(mw) + x / mw;
-    let start = ((tile * mw * mh * bytes) >> 7) + (y / 8 % bh) * 64 * bytes;
+    let start = ((tile * mw * mh * bytes) >> (3 + bank_bits(bytes))) + (y / 8 % bh) * 64 * bytes;
     let pipe = (b(x, 3) ^ b(y, 3) ^ b(x, 4)) | (b(x, 4) ^ b(y, 4)) << 1 | (b(x, 5) ^ b(y, 5)) << 2;
     let (tx, ty) = (x / 64, y / (8 * bh));
+    if bank_bits(bytes) == 3 {
+        let bank = (b(tx, 0) ^ b(ty, 2)) | (b(tx, 1) ^ b(ty, 1) ^ b(ty, 2)) << 1 | (b(tx, 2) ^ b(ty, 0)) << 2;
+        return (start, bank << 11 | pipe << 8);
+    }
     let bank = (b(tx, 0) ^ b(ty, 3)) | (b(tx, 1) ^ b(ty, 2) ^ b(ty, 3)) << 1 | (b(tx, 2) ^ b(ty, 1)) << 2 | (b(tx, 3) ^ b(ty, 0)) << 3;
     (start, bank << 11 | pipe << 8)
 }
 #[inline(always)]
-fn macro_place(total: u64, spread: u64) -> u64 { (total & !255) << 7 | spread | (total & 255) }
+fn macro_place(total: u64, spread: u64, banks: u64) -> u64 { (total & !255) << (3 + banks) | spread | (total & 255) }
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn copy(tiling: u32, at: u64, pitch: u64, bytes: u64, w: u64, h: u64, rows: *mut u8, row: usize, back: bool) {
@@ -156,14 +163,14 @@ unsafe fn copy_rows(tiling: u32, at: u64, pitch: u64, bytes: u64, w: u64, part: 
         return;
     }
     if macro2d(tiling) {
-        let micro = if tiling == 10 { 9 } else { 13 };
+        let (micro, banks) = (if tiling == 10 { 9 } else { 13 }, bank_bits(bytes));
         let (xs, ys): ([u64; 8], [u64; 8]) = (std::array::from_fn(|i| offset(micro, i as u64, 0, 8, bytes)), std::array::from_fn(|i| offset(micro, 0, i as u64, 8, bytes)));
         macro_rules! run { ($t:ty) => { for ty in part.clone().step_by(8) { for tx in (0..w).step_by(8) {
             let (start, spread) = macro_tile(tx, ty, pitch, bytes);
             for y in ty..(ty + 8).min(part.end) {
                 let to = rows.add(y as usize * row) as *mut $t;
                 for x in tx..(tx + 8).min(w) {
-                    let a = (at + macro_place(start + xs[x as usize & 7] + ys[y as usize & 7], spread)) as *mut $t;
+                    let a = (at + macro_place(start + xs[x as usize & 7] + ys[y as usize & 7], spread, banks)) as *mut $t;
                     let b = to.add(x as usize);
                     if back { a.write_unaligned(b.read_unaligned()) } else { b.write_unaligned(a.read_unaligned()) }
                 }
@@ -185,7 +192,7 @@ unsafe fn copy_rows(tiling: u32, at: u64, pitch: u64, bytes: u64, w: u64, part: 
 pub fn footprint(img: &Image, h: u32, pitch: u64) -> u64 {
     let rows = h.div_ceil(if img.dfmt >= 35 { 4 } else { 1 }) as u64;
     let tiling = fit(img.tiling, size(img.dfmt), pitch, rows);
-    pitch * size(img.dfmt) * if linear(tiling) { rows } else if macro2d(tiling) { rows.next_multiple_of(macro_size(size(img.dfmt)).1) } else { rows.next_multiple_of(8) }
+    pitch * size(img.dfmt) * padded(tiling, size(img.dfmt), rows)
 }
 pub unsafe fn unpack(img: &Image, tiling: u32, at: u64, w: u32, h: u32, pitch: u64) -> Vec<u32> {
     let mut out = vec![0u32; (w * h) as usize];
@@ -216,6 +223,7 @@ impl Image {
         let bytes = size(self.dfmt);
         let mut at = self.base;
         let layers = if self.kind == 11 { (self.depth.max(1)) * 6 } else { self.depth.max(1) } as u64;
+        let layers = if self.pow2 && matches!(self.kind, 11 | 13) { layers.next_power_of_two() } else { layers };
         for l in 0.. {
             let (w, h) = ((self.w >> l).max(1), (self.h >> l).max(1));
             let pad = |v: u32| if self.pow2 { v.next_power_of_two() } else { v };
@@ -522,8 +530,8 @@ mod tests {
         assert!(s.iter().enumerate().all(|(i, o)| *o == i as u64 * n), "layout {m}, {n} bytes");
     } } }
     #[test]
-    fn macro_copy_matches_offset() { for m in [9, 10, 13, 14] { for n in [1u64, 4, 8, 16] {
-        for (w, h, cw, ch) in [(macro_size(n).0 * 2, macro_size(n).1 * 2 + 8, macro_size(n).0 * 2 - 3, macro_size(n).1 * 2 + 3), (1920, 1080, 1920, 1080)] {
+    fn macro_copy_matches_offset() { for m in [9, 10, 13, 14] { for n in [1u64, 2, 4, 8, 16] {
+        for (w, h, cw, ch) in [(macro_size(n).0 * 2, macro_size(n).1 * 2 + 8, macro_size(n).0 * 2 - 3, macro_size(n).1 * 2 + 3), (1920u64.next_multiple_of(macro_size(n).0), 1080, 1920, 1080)] {
             let mut mem: Vec<u8> = (0..w * (h + macro_size(n).1) * n).map(|i| (i * 7 + i / 251) as u8).collect();
             let mut rows = vec![0u8; (w * h * n) as usize];
             unsafe { copy(m, mem.as_ptr() as u64, w, n, cw, ch, rows.as_mut_ptr(), (w * n) as usize, false); }

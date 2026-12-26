@@ -149,7 +149,12 @@ fn live() {
                 continue;
             }
             if w == "where" { crate::threads::report(); continue; }
+            if w == "card" { crate::raster::card::MODE.store(1, std::sync::atomic::Ordering::Relaxed); continue; }
             if w == "compare" { crate::raster::card::MODE.store(2, std::sync::atomic::Ordering::Relaxed); continue; }
+            if let Some(l) = w.strip_prefix("cpu=") { *crate::raster::card::HELD_BACK.lock().unwrap() = l.split(',').filter_map(|p| u64::from_str_radix(p, 16).ok()).collect(); continue; }
+            if let Some(n) = w.strip_prefix("roll=") { crate::videoout::ROLL.store(n.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed); continue; }
+            if w == "patch" { crate::raster::card::REDO.store(true, std::sync::atomic::Ordering::Relaxed); continue; }
+            if let Some(p) = w.strip_prefix("snap=") { crate::raster::card::SNAP.store(u64::from_str_radix(p, 16).unwrap_or(0), std::sync::atomic::Ordering::Relaxed); continue; }
             if w == "trace" { crate::gpu::TRACE_NOW.store(true, std::sync::atomic::Ordering::Relaxed); continue; }
             if w == "oldclear" { crate::raster::OLD_CLEAR.fetch_xor(true, std::sync::atomic::Ordering::Relaxed); continue; }
             if w == "quit" { let _ = std::fs::remove_file(&file); crate::log!("-- stopped: as asked --"); crate::kernel::finish(0) }

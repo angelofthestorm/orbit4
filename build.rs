@@ -22,6 +22,7 @@ fn icon(ico: &[u8]) -> Vec<u8> {
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=orbit4=/HIGHENTROPYVA:NO");
+        println!("cargo:rustc-link-arg-bin=orbit4=/STACK:0x800000");
         println!("cargo:rerun-if-changed=src/icon.ico");
         println!("cargo:rerun-if-changed=build.rs");
         let res = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon.res");

@@ -324,7 +324,7 @@ unsafe fn syscall(n: u32, f: &mut Frame) -> R {
             }
             Ok(total)
         }
-        4 => write(a(0) as i32, buf(a(1), a(2))?),
+        4 => { let b = buf(a(1), a(2))?; unsafe { printed_at(b, f.rbp) }; write(a(0) as i32, b) }
         5 => {
             let p = mem::cstr(a(0));
             if p.ends_with("-corrupt") || (p.ends_with("db-err") && a(1) & 3 != 0) { log_line(&format!("damage report {p}")); cpu::backtrace(f.rbp); crate::managed::strings(f.rsp); }
@@ -449,6 +449,13 @@ unsafe fn syscall(n: u32, f: &mut Frame) -> R {
             if ok(a(2), 4) { w32(a(2), 0)?; }
             Ok(0)
         }
+        547 => {
+            let Some((s, r)) = mem::query(a(0), false) else { return Err(13) };
+            if a(1) != 0 { w64(a(1), s)?; }
+            if a(2) != 0 { w64(a(2), r.end)?; }
+            if a(3) != 0 { w32(a(3), r.prot)?; }
+            Ok(0)
+        }
         548 => {
             let mut r = Ok(0);
             let mut done = 0;
@@ -457,9 +464,9 @@ unsafe fn syscall(n: u32, f: &mut Frame) -> R {
                 let (at, off, len, prot, op) = (g64(e)?, g64(e + 8)?, g64(e + 16)?, g32(e + 24)? & 0xff, g32(e + 28)?);
                 if std::env::var_os("ORBIT4_MEMTRACE").is_some() { log_line(&format!("mem trace batch_map flags {:#x}: op {op} at {at:#x} phys {off:#x} len {len:#x} prot {prot:#x}", a(1))); }
                 let one = match op {
-                    0 => { let r = map_dmem(at, len, prot, a(1), off); crate::cpu::watch_rearm(at, len); r }
+                    0 => { let r = map_dmem(at, len, prot, a(1), off); if r.is_ok() { set_kind(off, len, g32(e + 24)? >> 8 & 0xff); } crate::cpu::watch_rearm(at, len); r }
                     1 => if mem::unmap(at, len) { Ok(0) } else { Err(EINVAL) },
-                    2 | 4 => if mem::protect(at, len, prot) { Ok(0) } else { Err(EINVAL) },
+                    2 | 4 => if mem::protect(at, len, prot) { if op == 4 { retype(at, len, g32(e + 24)? >> 8 & 0xff); } Ok(0) } else { Err(EINVAL) },
                     3 => mem::map(at, len, prot, 0, a(1) & 0x10 != 0, "flexible").ok_or(ENOMEM),
                     _ => Err(EINVAL),
                 };
@@ -469,7 +476,8 @@ unsafe fn syscall(n: u32, f: &mut Frame) -> R {
             if a(4) != 0 { w32(a(4), done)?; }
             r
         }
-        628 => map_dmem(a(0), a(1), a(3) as u32, a(4), a(5)),
+        628 => { let r = map_dmem(a(0), a(1), a(3) as u32, a(4), a(5)); if r.is_ok() && a(2) as i32 >= 0 { set_kind(a(5), a(1), a(2) as u32); } r }
+        379 => if mem::protect(a(0), a(1), a(3) as u32) { retype(a(0), a(1), a(2) as u32); Ok(0) } else { Err(EINVAL) },
         661 | 669 => aio_submit(if n == 661 { 1 } else { a(0) }, if n == 661 { a(0) } else { a(1) }, if n == 661 { a(1) } else { a(2) }, if n == 661 { a(3) } else { a(4) }),
         662 | 663 | 664 | 666 => {
             if a(2) != 0 { for i in 0..a(1).min(4096) { w32(a(2) + i * 4, if n == 662 { 0 } else { 3 })?; } }
@@ -709,7 +717,8 @@ unsafe fn ioctl(f: &Frame) -> R {
                 let mut at = mem::up(lo, al);
                 for (s, b) in g.iter() { if s + b.len <= at { continue; } if *s >= at + len { break; } at = mem::up(s + b.len, al); }
                 if len == 0 || at + len > hi { return Err(35); }
-                g.insert(at, Block { len, kind: g32(p + 32)?, va: 0 });
+                g.insert(at, Block { len, va: 0 });
+                set_kind(at, len, g32(p + 32)?);
                 w64(p, at)?;
                 log_line(&format!("direct memory {at:#x} + {len:#x}, type {}", g32(p + 32)?));
                 return Ok(0);
@@ -744,14 +753,36 @@ unsafe fn ioctl(f: &Frame) -> R {
 }
 const DMEM_SIZE: u64 = 0x1_8000_0000;
 #[derive(Clone)]
-struct Block { len: u64, kind: u32, va: u64 }
+struct Block { len: u64, va: u64 }
+static KINDS: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+fn set_kind(at: u64, len: u64, kind: u32) {
+    if len == 0 { return; }
+    let (mut m, end) = (KINDS.lock().unwrap(), at + len);
+    let over: Vec<(u64, (u64, u32))> = m.range(..end).filter(|(_, k)| k.0 > at).map(|(s, k)| (*s, *k)).collect();
+    for (s, (e, k)) in over {
+        m.remove(&s);
+        if s < at { m.insert(s, (at, k)); }
+        if e > end { m.insert(end, (e, k)); }
+    }
+    m.insert(at, (end, kind));
+}
+fn retype(at: u64, len: u64, kind: u32) {
+    let mut a = at;
+    while a < at + len {
+        let Some((s, r)) = mem::query(a, false) else { return };
+        let end = r.end.min(at + len);
+        if let Some(p) = r.phys { set_kind(p + (a - s), end - a, kind); }
+        a = end;
+    }
+}
 static DMEM: Mutex<BTreeMap<u64, Block>> = Mutex::new(BTreeMap::new());
 pub fn alloc_dmem(len: u64) -> Option<u64> {
     let mut g = DMEM.lock().unwrap();
     let mut at = 0;
     for (s, b) in g.iter() { if *s >= at + len { break; } at = mem::up(s + b.len, len); }
     if at + len > DMEM_SIZE { return None; }
-    g.insert(at, Block { len, kind: 3, va: 0 });
+    g.insert(at, Block { len, va: 0 });
+    set_kind(at, len, 3);
     Some(at)
 }
 fn pool_prot(p: u32) -> u32 { if p & 2 != 0 { p | 1 } else { p } }
@@ -972,6 +1003,10 @@ fn pwrite(fd: i32, b: &[u8], at: u64) -> R {
     }
 }
 fn print_guest(b: &[u8]) { for l in String::from_utf8_lossy(b).lines() { log_line(&format!("PS4> {l}")); } }
+unsafe fn printed_at(b: &[u8], bp: u64) {
+    static WHERE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(w) = WHERE.get_or_init(|| std::env::var("ORBIT4_WHERE").ok()) { if String::from_utf8_lossy(b).contains(w.as_str()) { cpu::backtrace(bp); } }
+}
 fn random(b: &mut [u8]) {
     use std::hash::{BuildHasher, Hasher};
     for c in b.chunks_mut(8) {
@@ -981,7 +1016,7 @@ fn random(b: &mut [u8]) {
 }
 fn open(p: &str, flags: u64) -> R {
     let r = open2(p, flags);
-    log_line(&format!("open {p} -> {}", match r { Ok(v) => format!("fd {v}"), Err(e) => format!("error {e}") }));
+    if p != "/dev/usbctl" { log_line(&format!("open {p} -> {}", match r { Ok(v) => format!("fd {v}"), Err(e) => format!("error {e}") })); }
     r
 }
 fn open2(p: &str, flags: u64) -> R {
@@ -1144,7 +1179,12 @@ unsafe fn virtual_query(addr: u64, flags: u64, out: u64, size: u64) -> R {
     b[24..28].copy_from_slice(&r.prot.to_le_bytes());
     if let Some(phys) = r.phys {
         b[16..24].copy_from_slice(&phys.to_le_bytes());
-        let kind = DMEM.lock().unwrap().range(..=phys).next_back().filter(|(s, b)| phys < *s + b.len).map_or(0, |(_, b)| b.kind);
+        let here = phys + addr.max(s) - s;
+        let (from, to, kind) = KINDS.lock().unwrap().range(..=here).next_back().filter(|(_, k)| here < k.0).map_or((phys, phys + (r.end - s), 0), |(f, k)| (*f, k.0, k.1));
+        let (start, end) = (s + from.saturating_sub(phys), (s + (to - phys)).min(r.end));
+        b[..8].copy_from_slice(&start.to_le_bytes());
+        b[8..16].copy_from_slice(&end.to_le_bytes());
+        b[16..24].copy_from_slice(&(phys + (start - s)).to_le_bytes());
         b[28..32].copy_from_slice(&kind.to_le_bytes());
         b[32] = 0x12;
     } else {

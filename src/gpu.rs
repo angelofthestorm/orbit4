@@ -15,7 +15,7 @@ impl Regs {
     fn set(&mut self, r: u32, v: u32) { if let Some(x) = self.0.get_mut(r as usize) { *x = v; } }
 }
 #[derive(Default)]
-pub struct Gpu { tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64), std::hash::BuildHasherDefault<crate::gcn::Hash>>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64 }
+pub struct Gpu { tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64), std::hash::BuildHasherDefault<crate::gcn::Hash>>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64, indirect: u64, queue: u64 }
 pub static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 pub static TRACE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn tracing() -> bool { trace_frame() }
@@ -52,27 +52,134 @@ pub fn clock() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64 / 10 + 1
 }
 
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MARKS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+static BELL: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+static WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn ring() {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if WAITING.load(std::sync::atomic::Ordering::SeqCst) > 0 { drop(BELL.0.lock().unwrap()); BELL.1.notify_all(); }
+}
+#[allow(clippy::type_complexity)]
+static PAST: Mutex<BTreeMap<u64, std::collections::VecDeque<(u64, u32, u32)>>> = Mutex::new(BTreeMap::new());
+thread_local! {
+    static WAS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    pub static DUE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+unsafe fn before(to: u64) { if mem::readable(to, 8) { WAS.with(|w| w.set(std::ptr::read_volatile(to as *const [u32; 2]))); } }
+fn passed(at: u64, due: u64, test: &dyn Fn(u32) -> bool) -> Option<u64> {
+    let (handed, mut now) = HANDED_WITH.with(|h| { let h = h.borrow(); (h.0, h.1.iter().find(|x| x.0 == at).map(|x| x.1)) });
+    let p = PAST.lock().unwrap();
+    let mut late = false;
+    for &(t, was, is) in p.get(&at).into_iter().flatten() {
+        if t <= handed { continue; }
+        if t > due {
+            if !late { late = true; if now.is_some_and(test) { return Some(due); } }
+            if test(was) { return Some(due); }
+            if test(is) { return Some(t); }
+        }
+        now = Some(is);
+    }
+    (!late && now.is_some_and(test)).then_some(due)
+}
+thread_local! {
+    pub static HANDED_WITH: std::cell::RefCell<(u64, Vec<(u64, u32)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+pub unsafe fn waited_for(at: u64, dwords: u64, depth: u32, out: &mut Vec<(u64, u32)>) {
+    if depth > 4 || dwords == 0 || dwords > 1 << 22 || !mem::readable(at, dwords * 4) { return; }
+    let w = std::slice::from_raw_parts(at as *const u32, dwords as usize);
+    let mut i = 0;
+    while i < w.len() {
+        let h = w[i];
+        if h == ONE_WORD_NOP { i += 1; continue; }
+        if h >> 30 != 3 { i += if h >> 30 == 0 { (h >> 16 & 0x3fff) as usize + 2 } else { 1 }; continue; }
+        let n = (h >> 16 & 0x3fff) as usize + 1;
+        if i + 1 + n > w.len() { return; }
+        let a = &w[i + 1..i + 1 + n];
+        i += 1 + n;
+        let addr = |k: usize| a[k] as u64 | (a[k + 1] as u64 & 0xffff) << 32;
+        match (h >> 8) as u8 {
+            0x3c if n >= 5 && a[0] >> 4 & 1 == 1 => { let to = addr(1) & !3; if !out.iter().any(|x| x.0 == to) && mem::readable(to, 4) { out.push((to, std::ptr::read_volatile(to as *const u32))); } }
+            0x3f | 0x33 if n >= 3 => waited_for(addr(0), a[2] as u64 & 0xf_ffff, depth + 1, out),
+            _ => {}
+        }
+    }
+}
+unsafe fn remember(to: u64, n: u64) {
+    if !mem::readable(to, n.min(8)) { return; }
+    let (now, was) = (clock(), WAS.with(|w| w.get()));
+    let mut p = PAST.lock().unwrap();
+    if p.len() > 8192 { p.clear(); }
+    for i in 0..n.div_ceil(4).min(2) {
+        let v = p.entry(to + i * 4).or_default();
+        if v.len() >= 40 { v.pop_front(); }
+        v.push_back((now, was[i as usize], std::ptr::read_volatile((to + i * 4) as *const u32)));
+    }
+}
+unsafe fn mark(to: u64, n: u64) {
+    if !mem::readable(to, 4) { return; }
+    remember(to, n);
+    { let mut m = MARKS.lock().unwrap(); if m.len() > 4096 { m.clear(); } m.insert(to, std::ptr::read_volatile(to as *const u32)); }
+    crate::raster::card::touched(to, n);
+    ring();
+}
+fn done_at() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (now, from) = (clock(), SHOWN.load(std::sync::atomic::Ordering::Relaxed));
+    let at = from + now.saturating_sub(from) / 8;
+    LAST.fetch_max(at, std::sync::atomic::Ordering::Relaxed).max(at)
+}
+
+static TURN: Mutex<bool> = Mutex::new(false);
+static TURN_FREE: std::sync::Condvar = std::sync::Condvar::new();
+fn take_turn() { let mut t = TURN.lock().unwrap(); while *t { t = TURN_FREE.wait(t).unwrap(); } *t = true; }
+fn end_turn() { *TURN.lock().unwrap() = false; TURN_FREE.notify_one(); }
+static COMPUTE: Mutex<BTreeMap<u64, Gpu>> = Mutex::new(BTreeMap::new());
+
 thread_local! {
     pub static MAY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+static LONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn patience() -> u64 {
+    let (now, long, step) = (ticks(), LONG.load(std::sync::atomic::Ordering::SeqCst), STEP.load(std::sync::atomic::Ordering::SeqCst));
+    let held = if step != 0 && now > step && is_long(now - step) { now - step } else { 0 };
+    now.saturating_sub(long + held)
+}
+fn is_long(t: u64) -> bool { t > 80_000_000 }
 unsafe fn wait_memory(a: &[u32]) {
     let get = |i: usize| a.get(i).copied().unwrap_or(0);
     if get(0) >> 4 & 1 == 0 || !MAY_WAIT.with(|w| w.get()) { return; }
     let (at, want, mask, how) = ((get(1) as u64 | (get(2) as u64 & 0xffff) << 32) & !3, get(3), get(4), get(0) & 7);
     if !mem::readable(at, 4) { return; }
-    let done = || {
-        let v = std::ptr::read_volatile(at as *const u32) & mask;
-        match how { 0 => true, 1 => v < want, 2 => v <= want, 3 => v == want, 4 => v != want, 5 => v >= want, _ => v > want }
-    };
-    let began = Instant::now();
-    while !done() {
-        if began.elapsed().as_secs() >= 2 {
+    let test = |v: u32| { let v = v & mask; match how { 0 => true, 1 => v < want, 2 => v <= want, 3 => v == want, 4 => v != want, 5 => v >= want, _ => v > want } };
+    let done = || test(std::ptr::read_volatile(at as *const u32));
+    let due = DUE.with(|d| d.get());
+    let came = || match passed(at, due, &test) { Some(t) => { DUE.with(|d| d.set(t.max(due))); true } None => false };
+    if done() || came() { came(); return; }
+    end_turn();
+    crate::videoout::stalled(true);
+    struct Back;
+    impl Drop for Back { fn drop(&mut self) { crate::videoout::stalled(false); take_turn(); } }
+    let _back = Back;
+    let began = patience();
+    while !done() && !came() {
+        if patience().saturating_sub(began) as f64 * tick_length() >= 2e9 {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 { log!("gpu: gave up waiting for {at:#x} (function {how}, {want:#x} under mask {mask:#x}, value {:#x})", std::ptr::read_volatile(at as *const u32)); }
             return;
         }
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let g = BELL.0.lock().unwrap();
+        if !done() { drop(BELL.1.wait_timeout(g, std::time::Duration::from_micros(500))); }
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+    if !came() { DUE.with(|d| d.set(clock())); }
+}
+pub fn keeping() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ORBIT4_KEEP").is_some())
 }
 pub fn tallying() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -105,8 +212,10 @@ static CE_SYNC: Mutex<CeSync> = Mutex::new(CeSync { ce: 0, de: 0, ce_done: true,
 static CE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 static CE_RAM: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 const CE_RAM_DWORDS: usize = 0x3000;
+pub static CE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub unsafe fn run_pair(dcb: (u64, u64), ccb: Option<(u64, u64)>) {
     let Some((cat, cdw)) = ccb else { return run(dcb.0, dcb.1) };
+    CE_USED.store(true, std::sync::atomic::Ordering::Relaxed);
     { let mut s = CE_SYNC.lock().unwrap(); *s = CeSync { ce: 0, de: 0, ce_done: false, de_done: false }; }
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| log!("gpu: running a constant engine stream ({cdw} dwords at {cat:#x})"));
@@ -120,12 +229,14 @@ pub unsafe fn run_pair(dcb: (u64, u64), ccb: Option<(u64, u64)>) {
         let mut s = CE_SYNC.lock().unwrap(); s.de_done = true; CE_MOVED.notify_all();
     });
 }
+const ONE_WORD_NOP: u32 = 0xffff_1000;
 unsafe fn ce_run(at: u64, dwords: u64, depth: u32) {
     if depth > 4 || dwords == 0 || dwords > 1 << 22 || !mem::readable(at, dwords * 4) { return; }
     let w = std::slice::from_raw_parts(at as *const u32, dwords as usize);
     let mut i = 0;
     while i < w.len() {
         let h = w[i];
+        if h == ONE_WORD_NOP { i += 1; continue; }
         if h >> 30 != 3 { i += if h >> 30 == 0 { (h >> 16 & 0x3fff) as usize + 2 } else { 1 }; continue; }
         let n = (h >> 16 & 0x3fff) as usize + 1;
         if i + 1 + n > w.len() { return; }
@@ -164,13 +275,21 @@ unsafe fn ce_run(at: u64, dwords: u64, depth: u32) {
     }
 }
 pub static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-pub unsafe fn run(at: u64, dwords: u64) {
+pub unsafe fn run(at: u64, dwords: u64) { run_on(0, at, dwords) }
+pub unsafe fn run_on(queue: u64, at: u64, dwords: u64) {
+    take_turn();
     RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TRACING.store(trace_now(), std::sync::atomic::Ordering::Relaxed);
     let t = Instant::now();
-    crate::raster::card::tick();
-    GPU.lock().unwrap().get_or_insert_with(Gpu::default).buffer(at, dwords, 0);
+    crate::raster::card::begun();
+    if queue == 0 { GPU.lock().unwrap().get_or_insert_with(Gpu::default).buffer(at, dwords, 0); } else {
+        let mut g = COMPUTE.lock().unwrap().remove(&queue).unwrap_or_default();
+        g.queue = queue;
+        g.buffer(at, dwords, 0);
+        COMPUTE.lock().unwrap().insert(queue, g);
+    }
     spent(0, t);
+    end_turn();
 }
 
 impl Gpu {
@@ -182,6 +301,7 @@ impl Gpu {
         while i < w.len() {
             let h = w[i];
             match h >> 30 {
+                _ if h == ONE_WORD_NOP => i += 1,
                 3 => {
                     let n = (h >> 16 & 0x3fff) as usize + 1;
                     if i + 1 + n > w.len() { return; }
@@ -197,13 +317,19 @@ impl Gpu {
         if matches!(op, 0x3f | 0x33) { return self.packet_inner(op, a, depth); }
         let t = ticks();
         let key = if matches!(op, 0x27 | 0x2d | 0x35) { 0x100 | (self.reg(0xa202) >> 4 & 7) } else { op as u32 };
+        if op != 0x3c { STEP.store(t, std::sync::atomic::Ordering::SeqCst); }
         self.packet_inner(op, a, depth);
+        if op != 0x3c {
+            let took = ticks().saturating_sub(t);
+            if is_long(took) { LONG.fetch_add(took, std::sync::atomic::Ordering::SeqCst); }
+            STEP.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
         BY_PACKET[key as usize].fetch_add(ticks().saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
     }
     unsafe fn packet_inner(&mut self, op: u8, a: &[u32], depth: u32) {
         let addr = |lo: usize| a.get(lo).copied().unwrap_or(0) as u64 | (a.get(lo + 1).copied().unwrap_or(0) as u64 & 0xffff) << 32;
         let arg = |i: usize| a.get(i).copied().unwrap_or(0);
-        if trace_frame() && !matches!(op, 0x10 | 0x69 | 0x76 | 0x68 | 0x79) { log!("frame trace: packet {op:#x} {:x?}", &a[..a.len().min(8)]); }
+        if trace_frame() && !matches!(op, 0x10 | 0x69 | 0x76 | 0x68 | 0x79) { log!("frame trace: packet {op:#x} {:x?} on {}", &a[..a.len().min(8)], self.queue); }
         if tallying() && std::env::var_os("ORBIT4_PACKETS").is_some() {
             *self.tally.entry(format!("packet {op:#x}")).or_default() += 1;
             if op == 0x50 { *self.tally.entry(format!("copy {:#x} -> {:#x}, {:#x} bytes, control {:#x}", addr(1), addr(3), arg(5) & 0x1f_ffff, arg(0))).or_default() += 1; }
@@ -216,6 +342,20 @@ impl Gpu {
             }
             0x12 => self.regs.0[0xa000..0xb000].fill(0),
             0x2f => self.instances = arg(0),
+            0x11 => if arg(0) & 15 == 1 { self.indirect = addr(1) & !7; },
+            0x16 => {
+                let at = if self.queue != 0 && a.len() >= 3 { addr(0) & !3 } else { self.indirect + arg(0) as u64 };
+                if crate::raster::card::newer(at, 12) {
+                    let (s, regs) = (self.shader(0x2e0c), &self.regs);
+                    let t = Instant::now();
+                    let ran = crate::raster::dispatch_from(&|r| regs.get(r), s, at);
+                    spent(1, t);
+                    if ran { return; }
+                }
+                crate::raster::card::settle(at, 12);
+                if trace_frame() && mem::readable(at, 12) { log!("frame trace:   sizes at {at:#x} from memory: {:?}", *(at as *const [u32; 3])); }
+                if mem::readable(at, 12) { let n: [u32; 3] = std::array::from_fn(|i| ((at + i as u64 * 4) as *const u32).read_unaligned()); if n.iter().all(|n| *n != 0) { self.packet_inner(0x15, &[n[0], n[1], n[2], 1], depth); } }
+            }
             0x27 => self.draw(arg(3), Some(addr(1))),
             0x2d => self.draw(arg(0), None),
             0x35 => self.draw(arg(2), Some(self.index_base + arg(1) as u64 * if self.index_type & 3 == 1 { 4 } else { 2 })),
@@ -224,30 +364,40 @@ impl Gpu {
             0x15 => { self.dispatches += 1; let s = self.shader(0x2e0c);
                 if tallying() { *self.tally.entry(format!("compute {s:#x}, {}x{}x{} groups, user data {:x?}", arg(0), arg(1), arg(2), (0..8).map(|i| self.reg(0x2e40 + i)).collect::<Vec<_>>())).or_default() += 1; } self.note(format!("compute shader {s:#x}, {}x{}x{} groups", arg(0), arg(1), arg(2)));
                 let f = format!("runtime/gpu/cs_{s:x}.bin");
-                if self.seen.insert(f.clone()) && mem::readable(s, 0x1000) {
-                    let _ = std::fs::write(&f, std::slice::from_raw_parts(s as *const u8, 0x1000));
+                if self.seen.insert(f.clone()) && mem::readable(s, 0x4000) {
+                    if keeping() { let _ = std::fs::write(&f, std::slice::from_raw_parts(s as *const u8, 0x4000)); }
                     log!("gpu: {f} size {:?} rsrc2 {:#x} user data {:x?}", [0x2e07, 0x2e08, 0x2e09].map(|r| self.reg(r)), self.reg(0x2e13), (0..16).map(|i| self.reg(0x2e40 + i)).collect::<Vec<_>>());
                 }
                 let t = Instant::now(); let regs = &self.regs; crate::raster::dispatch(&|r| regs.get(r), s, [arg(0), arg(1), arg(2)]); spent(1, t); }
             0x10 if a.len() >= 4 && arg(0) & !0xf == 0x6875_0780 => {
                 let to = addr(1) & !3;
-                if to != 0 && mem::writable_bytes(to, 4) { w32(to, arg(3)); }
+                crate::raster::card::hand_back();
+                before(to);
+                if to != 0 && mem::writable_bytes(to, 4) { w32(to, arg(3)); mark(to, 4); }
+                SHOWN.store(clock(), std::sync::atomic::Ordering::Relaxed);
                 crate::videoout::end_of_pipe();
             }
             0x47 => {
                 let to = addr(1) & !3;
-                match arg(2) >> 29 { 1 => w32(to, arg(3)), 2 => w64(to, arg(3) as u64 | (arg(4) as u64) << 32), 3 | 4 => w64(to, clock()), _ => {} }
+                before(to);
+                match arg(2) >> 29 { 1 => w32(to, arg(3)), 2 => w64(to, arg(3) as u64 | (arg(4) as u64) << 32), 3 | 4 => w64(to, done_at()), _ => {} }
+                mark(to, 8);
                 if arg(2) >> 24 & 3 != 0 { crate::videoout::end_of_pipe(); }
             }
             0x49 => {
                 let to = addr(2) & !3;
-                match arg(1) >> 29 { 1 => w32(to, arg(4)), 2 => w64(to, arg(4) as u64 | (arg(5) as u64) << 32), 3 | 4 => w64(to, clock()), _ => {} }
+                before(to);
+                match arg(1) >> 29 { 1 => w32(to, arg(4)), 2 => w64(to, arg(4) as u64 | (arg(5) as u64) << 32), 3 | 4 => w64(to, done_at()), _ => {} }
+                mark(to, 8);
                 if arg(1) >> 24 & 3 != 0 { crate::videoout::end_of_pipe(); }
             }
-            0x48 => if arg(2) >> 29 == 2 { w32(addr(1) & !3, arg(3)); },
+            0x48 => if arg(2) >> 29 == 2 { before(addr(1) & !3); w32(addr(1) & !3, arg(3)); mark(addr(1) & !3, 4); },
             0x37 => if matches!(arg(0) >> 8 & 15, 1 | 2 | 5) {
                 let to = addr(1) & !3;
+                before(to);
                 for (i, v) in a.iter().skip(3).enumerate() { w32(to + if arg(0) >> 16 & 1 == 0 { i as u64 * 4 } else { 0 }, *v); }
+                crate::raster::card::wrote(to, a.len().saturating_sub(3) as u64 * 4);
+                mark(to, a.len().saturating_sub(3).max(1) as u64 * 4);
             },
             0x50 => {
                 let _t = Spent(2, Instant::now());
@@ -257,18 +407,23 @@ impl Gpu {
                 if arg(0) >> 20 & 3 != 1 && arg(0) >> 29 & 3 == 2 && crate::raster::card::fill(to, n, [arg(1); 2]) {
                     crate::raster::WROTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else if arg(0) >> 20 & 3 != 1 && n > 0 && mem::writable_bytes(to, n) {
-                    crate::raster::card::settle(to, n);
+                    crate::raster::card::bring_pictures(to, n);
                     crate::raster::WROTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if arg(0) >> 29 & 3 != 2 { crate::raster::card::settle(from, n); }
+                    if arg(0) >> 29 & 3 != 2 { crate::raster::card::bring(from, n); }
                     match arg(0) >> 29 & 3 {
                         2 => for i in 0..n / 4 { ((to + i * 4) as *mut u32).write_unaligned(arg(1)); },
                         0 | 3 if mem::readable(from, n) => std::ptr::copy(from as *const u8, to as *mut u8, n as usize),
                         _ => {}
                     }
+                    crate::raster::card::wrote(to, n);
+                    crate::raster::card::touched(to, n);
                 }
             }
             0x3f | 0x33 => self.buffer(addr(0), arg(2) as u64 & 0xf_ffff, depth + 1),
-            0x3c => { let t = Instant::now(); wait_memory(a); spent(3, t); }
+            0x3c => { let t = Instant::now(); wait_memory(a); spent(3, t);
+                let at = (arg(1) as u64 | (arg(2) as u64 & 0xffff) << 32) & !3;
+                if arg(0) >> 4 & 1 == 1 && (!MARKS.lock().unwrap().get(&at).is_some_and(|v| mem::readable(at, 4) && *v == std::ptr::read_volatile(at as *const u32))) { crate::raster::card::tick(); }
+            }
             0x85 => { let mut s = CE_SYNC.lock().unwrap(); s.de += 1; CE_MOVED.notify_all(); }
             0x86 => {
                 let mut s = CE_SYNC.lock().unwrap();
@@ -276,7 +431,7 @@ impl Gpu {
                 while !s.ce_done && s.ce <= s.de && t.elapsed().as_secs() < 2 { s = CE_MOVED.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap().0; }
             }
             0x89 => { let mut s = CE_SYNC.lock().unwrap(); s.ce = arg(0) as u64 | (arg(1) as u64) << 32; s.de = s.ce; CE_MOVED.notify_all(); }
-            0x10 | 0x11 | 0x13 | 0x28 | 0x42 | 0x43 | 0x46 | 0x58 | 0x80..=0x88 => {}
+            0x78 | 0x10 | 0x13 | 0x28 | 0x42 | 0x43 | 0x46 | 0x58 | 0x80..=0x88 => {}
             _ => if self.unknown.insert(op) { log!("gpu: packet {op:#x} is not handled yet ({a:x?})"); }
         }
     }
@@ -303,8 +458,8 @@ impl Gpu {
         for (kind, at, user) in [("vs", vs, 0x2c4c), ("ps", ps, 0x2c0c), ("es", es, 0x2ccc), ("gs", gs, 0x2c8c)] {
             if at == 0 || !self.known.insert((0xf0 | kind.as_bytes()[0] & 15, at, 0, 0)) { continue; }
             let f = format!("runtime/gpu/{kind}_{at:x}.bin");
-            if self.seen.insert(f.clone()) && mem::readable(at, 0x1000) {
-                let _ = std::fs::write(&f, std::slice::from_raw_parts(at as *const u8, 0x1000));
+            if self.seen.insert(f.clone()) && mem::readable(at, 0x4000) {
+                if keeping() { let _ = std::fs::write(&f, std::slice::from_raw_parts(at as *const u8, 0x4000)); }
                 log!("gpu: {f} user data {:x?}", (0..16).map(|i| self.reg(user + i)).collect::<Vec<_>>());
             }
         }
