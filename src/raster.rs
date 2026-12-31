@@ -337,6 +337,14 @@ unsafe fn fills(p: &gcn::Program, user: &[u32], groups: [usize; 3]) -> Option<(u
 }
 pub unsafe fn dispatch(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3]) { run(reg, cs, groups, None); }
 pub unsafe fn dispatch_from(reg: &dyn Fn(u32) -> u32, cs: u64, at: u64) -> bool { run(reg, cs, [1; 3], Some(at)) }
+pub unsafe fn look_ahead(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3], indirect: Option<u64>) -> bool {
+    let Some(p) = gcn::program(cs) else { return false };
+    let size = [0x2e07, 0x2e08, 0x2e09].map(|r| (reg(r) & 0xffff).max(1) as usize);
+    let rsrc2 = reg(0x2e13);
+    let user: Vec<u32> = (0..(rsrc2 >> 1 & 31).min(16)).map(|i| reg(0x2e40 + i)).collect();
+    if size.iter().product::<usize>() > 1024 || groups.contains(&0) { return false; }
+    card::look_ahead(&card::Work { program: &p, cs, user: &user, size, groups: groups.map(|n| n as usize), ids: [7, 8, 9].map(|b| rsrc2 >> b & 1 == 1), tgsize: rsrc2 >> 10 & 1 == 1, indirect, shared: (rsrc2 >> 15 & 0x1ff) * 128 })
+}
 unsafe fn run(reg: &dyn Fn(u32) -> u32, cs: u64, groups: [u32; 3], indirect: Option<u64>) -> bool {
     let Some(p) = gcn::program(cs) else { if indirect.is_none() { skip(cs, "compute shader cannot be read"); } return false };
     let size = [0x2e07, 0x2e08, 0x2e09].map(|r| (reg(r) & 0xffff).max(1) as usize);

@@ -50,6 +50,7 @@ fn forward(always: bool) {
     static LAST: Mutex<(u32, [u8; 4], [u8; 2])> = Mutex::new((0, [128; 4], [0; 2]));
     if crate::shell::GAME.load(Relaxed) { return; }
     let mut s = now();
+    if s.buttons & crate::offer::BUTTON != 0 && crate::shaders::chosen() { s.buttons &= !crate::offer::BUTTON; }
     if crate::keyhost::open() { crate::keyhost::pad(s.buttons, s.sticks, s.triggers); return; }
     if s.buttons & crate::offer::BUTTON != 0 && crate::offer::shown() { crate::offer::accept(); s.buttons &= !crate::offer::BUTTON; }
     let k = (s.buttons, s.sticks, s.triggers);

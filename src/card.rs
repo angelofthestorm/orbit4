@@ -154,7 +154,7 @@ struct Card {
     depths: HashMap<u64, Ds>,
     stencils: HashMap<u64, u64>, cleared: HashMap<u64, (f32, u8)>, depth_states: HashMap<(u32, bool, Option<super::Stencil>), P>,
     uploads: u64, upload_bytes: u64, buffer_bytes: u64, backs: u64, kept: HashMap<u64, Vec<u8>>,
-    region: u64, places: Vec<u64>, args: P,
+    region: u64, peek: bool, places: Vec<u64>, args: P,
     kept_buffers: Vec<(u64, Vec<u8>)>, worst: HashMap<u64, (u32, u64, u64)>,
     vshaders: HashMap<(usize, usize), (Arc<Program>, Option<Arc<Program>>, Option<Arc<Shader>>)>, vpipes: HashMap<(usize, usize, String), Option<P>>,
     cshaders: HashMap<(usize, usize), (Arc<Program>, Option<Arc<Shader>>)>, cpipes: HashMap<(usize, String), Option<P>>, wrote: Vec<Target>,
@@ -276,7 +276,12 @@ fn patched(cs: u64, mut text: String) -> String {
     text
 }
 pub static HELD_BACK: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-pub(super) unsafe fn compute(w: &Work) -> Did {
+pub(super) unsafe fn compute(w: &Work) -> Did { compute_on(w) }
+pub(super) unsafe fn look_ahead(w: &Work) -> bool {
+    if MODE.load(Relaxed) != 1 { return false; }
+    with(|c| { c.peek = true; let r = c.compute_as(w, false, false); c.peek = false; r.unwrap_or(false) }).unwrap_or(false)
+}
+unsafe fn compute_on(w: &Work) -> Did {
     with(|c| {
         let compare = MODE.load(Relaxed) == 2;
         if crate::gpu::CE_USED.load(Relaxed) { c.round += 1; }
@@ -483,7 +488,6 @@ const CACHE: &str = "runtime/shader-cache";
 fn cache_key(text: &str, target: &[u8]) -> u64 {
     text.bytes().chain(target.iter().copied()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
-static HASTY: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 unsafe fn compile(text: &str, target: &[u8]) -> Result<P, String> {
     let path = format!("{CACHE}/{:016x}.bin", cache_key(text, target));
     if let Ok(b) = std::fs::read(&path) {
@@ -493,18 +497,15 @@ unsafe fn compile(text: &str, target: &[u8]) -> Result<P, String> {
             return Ok(blob);
         }
     }
-    if let Some(b) = HASTY.lock().unwrap().get(&cache_key(text, target)) {
-        let mut blob = null_mut();
-        if D3DCreateBlob(b.len(), &mut blob) >= 0 && !blob.is_null() {
-            std::ptr::copy_nonoverlapping(b.as_ptr(), com!(@ *mut u8, blob, 3), b.len());
-            return Ok(blob);
-        }
-    }
     finish(text, target)
 }
 unsafe fn finish(text: &str, target: &[u8]) -> Result<P, String> {
+    let _busy = crate::shaders::begin();
+    finish_in_line(text, target)
+}
+unsafe fn finish_in_line(text: &str, target: &[u8]) -> Result<P, String> {
     let path = format!("{CACHE}/{:016x}.bin", cache_key(text, target));
-    let made = if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) { Err(APART.to_string()) } else { compile_now(text, target, 0) };
+    let made = if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) { Err(APART.to_string()) } else { compile_now(text, target) };
     if made.as_ref().is_err_and(|e| e.contains("X4026") || e.contains("X3663")) { let _ = std::fs::create_dir_all(CACHE); let _ = std::fs::write(&path, b""); return Err(APART.into()); }
     if let Ok(code) = made {
         let b = std::slice::from_raw_parts(com!(@ *const u8, code, 3), com!(@ usize, code, 4));
@@ -530,25 +531,11 @@ unsafe fn aside(key: u64, done: bool, text: String, target: &'static [u8]) -> Re
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let turn = NEXT.fetch_add(1, Relaxed) % 3;
     let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
-        let room = ROOM[turn].lock();
+        let _room = ROOM[turn].lock();
         #[link(name = "kernel32")]
         extern "system" { fn GetCurrentThread() -> *mut c_void; fn SetThreadPriority(t: *mut c_void, p: i32) -> i32; }
         SetThreadPriority(GetCurrentThread(), -1);
         let began = std::time::Instant::now();
-        let hasty = compile_now(&text, target, 4).ok();
-        if let Some(b) = hasty {
-            HASTY.lock().unwrap().insert(cache_key(&text, target), std::slice::from_raw_parts(com!(@ *const u8, b, 3), com!(@ usize, b, 4)).to_vec());
-            drop_com(b);
-            LATER.lock().unwrap().insert(key, true);
-            crate::log!("gpu: a program took {} ms to compile in a hurry on the side", began.elapsed().as_millis());
-            drop(room);
-            SetThreadPriority(GetCurrentThread(), -2);
-            static LAST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _last = LAST.lock();
-            if let Ok(b) = finish(&text, target) { drop_com(b); }
-            crate::log!("gpu: a program is finished after {} ms", began.elapsed().as_millis());
-            return;
-        }
         let made = finish(&text, target);
         crate::log!("gpu: a program took {} ms to compile on the side: {}", began.elapsed().as_millis(), made.as_ref().map_or_else(|e| e.clone(), |_| "ready".into()));
         if let Ok(b) = made { drop_com(b); }
@@ -559,6 +546,12 @@ unsafe fn aside(key: u64, done: bool, text: String, target: &'static [u8]) -> Re
 const NOT_YET: &str = "its program is not ready yet";
 static SOON: std::sync::Mutex<std::collections::BTreeMap<u64, bool>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 static SOON_DONE: std::sync::Condvar = std::sync::Condvar::new();
+pub fn play_now() { let _g = SOON.lock().unwrap(); SOON_DONE.notify_all(); }
+unsafe fn ahead_of_time(text: &str, target: &'static [u8]) -> bool {
+    if text.len() < 24_000 || std::fs::metadata(format!("{CACHE}/{:016x}.bin", cache_key(text, target))).is_ok() { return false; }
+    if let Ok(b) = soon(text, target, false) { drop_com(b); }
+    true
+}
 unsafe fn soon(text: &str, target: &'static [u8], wait: bool) -> Result<P, String> {
     let key = cache_key(text, target);
     if text.len() < 24_000 || std::fs::metadata(format!("{CACHE}/{key:016x}.bin")).is_ok() { return compile(text, target); }
@@ -566,15 +559,18 @@ unsafe fn soon(text: &str, target: &'static [u8], wait: bool) -> Result<P, Strin
     if !g.contains_key(&key) {
         g.insert(key, false);
         let text = text.to_string();
+        let busy = crate::shaders::begin();
         let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            let _busy = busy;
             #[link(name = "kernel32")]
             extern "system" { fn GetCurrentThread() -> *mut c_void; fn SetThreadPriority(t: *mut c_void, p: i32) -> i32; }
             SetThreadPriority(GetCurrentThread(), -1);
-            static ROOM: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(6), std::sync::Condvar::new());
+            static ROOM: std::sync::LazyLock<(std::sync::Mutex<u32>, std::sync::Condvar)> = std::sync::LazyLock::new(|| (std::sync::Mutex::new((std::thread::available_parallelism().map_or(8, |n| n.get()) as u32 / 2).clamp(3, 10)), std::sync::Condvar::new()));
             { let mut n = ROOM.0.lock().unwrap(); while *n == 0 { n = ROOM.1.wait(n).unwrap(); } *n -= 1; }
             let began = std::time::Instant::now();
-            let made = finish(&text, target);
+            let made = finish_in_line(&text, target);
             crate::log!("gpu: a program of {} letters was compiled on the side in {} ms", text.len(), began.elapsed().as_millis());
+            if made.as_ref().is_err_and(|e| e == APART) { let _ = compile_later(&text, target); }
             if let Ok(b) = made { drop_com(b); }
             { *ROOM.0.lock().unwrap() += 1; ROOM.1.notify_one(); }
             SOON.lock().unwrap().insert(key, true);
@@ -582,13 +578,15 @@ unsafe fn soon(text: &str, target: &'static [u8], wait: bool) -> Result<P, Strin
         });
     }
     if !wait && !g[&key] { return Err(NOT_YET.into()); }
-    while !g[&key] { g = SOON_DONE.wait(g).unwrap(); }
+    let waits = crate::shaders::waits();
+    while !g[&key] { if crate::shaders::play_now() { return Err(NOT_YET.into()); } g = SOON_DONE.wait(g).unwrap(); }
     drop(g);
+    drop(waits);
     compile(text, target)
 }
-unsafe fn compile_now(text: &str, target: &[u8], how: u32) -> Result<P, String> {
+unsafe fn compile_now(text: &str, target: &[u8]) -> Result<P, String> {
     let (mut code, mut errors) = (null_mut(), null_mut());
-    let r = D3DCompile(text.as_ptr(), text.len(), null(), null_mut(), null_mut(), b"main\0".as_ptr(), target.as_ptr(), 0x2000 | how, 0, &mut code, &mut errors);
+    let r = D3DCompile(text.as_ptr(), text.len(), null(), null_mut(), null_mut(), b"main\0".as_ptr(), target.as_ptr(), 0x2000, 0, &mut code, &mut errors);
     let said = if errors.is_null() { String::new() } else { std::ffi::CStr::from_ptr(com!(@ *const std::ffi::c_char, errors, 3)).to_string_lossy().into_owned() };
     drop_com(errors);
     if r < 0 { Err(said.lines().filter(|l| l.contains("error")).take(4).collect::<Vec<_>>().join("; ")) }
@@ -611,7 +609,7 @@ impl Card {
         let mut c = Card {
             laid: vec![], papers: vec![], stamps: vec![], voids: vec![], under: vec![], casts: HashMap::default(), turns: HashMap::default(), dev, ctx, swap, back: null_mut(), size: [0; 2], round: 1, version: 1, targets: HashMap::default(), textures: HashMap::default(), buffers: std::collections::BTreeMap::new(), samplers: HashMap::default(), blends: HashMap::default(),
             shaders: HashMap::default(), pipes: HashMap::default(), plain: HashMap::default(), vs: HashMap::default(), vertices: HashMap::default(), raster: null_mut(), blit: None, blits: HashMap::default(),
-            region: 0, blank: false, on_card: false, places: vec![], args: null_mut(), kept_buffers: vec![], dead: vec![], resting: vec![], spare: vec![], depths: HashMap::default(), stencils: HashMap::default(), cleared: HashMap::default(), depth_states: HashMap::default(), uploads: 0, upload_bytes: 0, buffer_bytes: 0, backs: 0, kept: HashMap::default(), worst: HashMap::default(),
+            region: 0, peek: false, blank: false, on_card: false, places: vec![], args: null_mut(), kept_buffers: vec![], dead: vec![], resting: vec![], spare: vec![], depths: HashMap::default(), stencils: HashMap::default(), cleared: HashMap::default(), depth_states: HashMap::default(), uploads: 0, upload_bytes: 0, buffer_bytes: 0, backs: 0, kept: HashMap::default(), worst: HashMap::default(),
             vshaders: HashMap::default(), vpipes: HashMap::default(), gpipes: HashMap::default(), scratch: HashMap::default(), to_depth: null_mut(), cshaders: HashMap::default(), cpipes: HashMap::default(), wrote: vec![], deep: vec![], clears: vec![], unclear: vec![], heads: HashMap::default(), quick: HashMap::default(), quick_vs: HashMap::default(), words: HashMap::default(), bound: None, newer: 0, swept: HashMap::default(), indices: HashMap::default(), quads: (null_mut(), 0), rasters: HashMap::default(),
             shared: null_mut(), game: (0, null_mut(), null_mut()),
         };
@@ -1700,7 +1698,7 @@ impl Card {
         if HELD_BACK.lock().unwrap().iter().any(|p| w.cs & 0xffffff == *p) { return Ok(false); }
         if w.shared > 8192 - 64 && shader.body.contains("sw[") { return Err("it shares too much memory in a group".into()); }
         if w.size[2] > 64 || w.groups.iter().any(|g| *g > 65535) { if crate::gpu::tracing() { crate::log!("frame trace:   cs {:#x} too many threads: {:?} x {:?}", w.cs, w.groups, w.size); } return Err("too many threads".into()); }
-        let k = self.work_out(&shader, w.user)?;
+        let k = if self.peek { WAVE.with(|v| { let v = &mut *v.borrow_mut(); v.guest.quiet = true; let k = shader.constants(v, w.user); v.guest.quiet = false; k })? } else { self.work_out(&shader, w.user)? };
         let at = |s: u16| if s == u16::MAX { 0 } else { k[s as usize] };
         let mut stores: Vec<Image> = shader.stores.iter().map(|s| Image::new(&s.map(at))).collect();
         if crate::gpu::tracing() { crate::log!("frame trace:   cs {:#x} writes {:x?}", w.cs, stores.iter().map(|s| s.base).collect::<Vec<_>>()); }
@@ -1737,7 +1735,7 @@ impl Card {
         let makes = stores.is_empty() && shader.written != 0 && w.size.iter().chain(&w.groups).product::<usize>() >= 1024 && (0..shader.buffers.len()).filter(|q| shader.written >> q & 1 == 1).all(|q| of(&shader.buffers[q]).1 >= 4096);
         let whole = shader.written != 0 && w.size.iter().chain(&w.groups).product::<usize>() >= 1 << 18;
         let big = makes || whole || !stores.is_empty() && w.size.iter().chain(&w.groups).product::<usize>() >= 1 << 13 || w.indirect.is_some();
-        if !big && !ours && !stores.iter().chain(&reads).any(held) && !stores.iter().any(deep) && !reads.iter().any(|i| self.depth_plane(i).is_some()) { if w.size.iter().chain(&w.groups).product::<usize>() >= 1 << 16 { gcn::note(format!("compute shader {:#x} left to the CPU: {} pictures and {:#x} buffers written, {} read", w.cs, stores.len(), shader.written, reads.len())); } return Ok(false); }
+        if !self.peek && !big && !ours && !stores.iter().chain(&reads).any(held) && !stores.iter().any(deep) && !reads.iter().any(|i| self.depth_plane(i).is_some()) { if w.size.iter().chain(&w.groups).product::<usize>() >= 1 << 16 { gcn::note(format!("compute shader {:#x} left to the CPU: {} pictures and {:#x} buffers written, {} read", w.cs, stores.len(), shader.written, reads.len())); } return Ok(false); }
         if shader.body.contains("sw[") && w.size.iter().product::<usize>() > 64 { return Err("it swaps values in a group of several waves".into()); }
         if shader.gathers.iter().any(|(_, s)| { let s = shader.samplers[*s].map(at); s[0] & 7 != 2 || s[0] >> 3 & 7 != 2 }) { return Err("it reads neighbouring places beyond the edge".into()); }
         let mut depth: Vec<Option<(u64, [P; 3])>> = vec![];
@@ -1758,7 +1756,7 @@ impl Card {
             let _ = if tall > 0 { writeln!(head, "#define Z{i}(row, slice) ((slice) < ud[{i}].w ? (row) + (slice) * ud[{i}].z : 0xffffffffu)") } else { writeln!(head, "#define Z{i}(row, slice) (row)") };
             let surface = self.depths.get(&at).map(|d| (d.w, d.h));
             depth.push(match surface {
-                Some((w, h)) if (img.dfmt, img.nfmt) == (4, 7) && w >= iw && w as u64 <= pitch.max(iw as u64) && h >= ih && h <= ih + 128 => Some((at, self.scratch(iw, ih)?)),
+                Some((w, h)) if (img.dfmt, img.nfmt) == (4, 7) && w >= iw && w as u64 <= pitch.max(iw as u64) && h >= ih && h <= ih + 128 => Some((at, if self.peek { [null_mut(); 3] } else { self.scratch(iw, ih)? })),
                 Some((w, h)) => return Err(format!("it writes a depth surface of {w}x{h} as {iw}x{ih}, pitch {pitch}, of format {} {}", img.dfmt, img.nfmt)),
                 None => None,
             });
@@ -1819,7 +1817,11 @@ impl Card {
                 let made = aside(key, known.is_some(), text.clone(), b"cs_5_0\0");
                 if LATER.lock().unwrap().get(&key) == Some(&false) { return Err("it is still being compiled".into()); }
                 made.map_err(|e| if e.ends_with(APART) { APART.into() } else { e })
-            } else { soon(&text, b"cs_5_0\0", true) };
+            } else {
+                if self.peek { return Ok(ahead_of_time(&text, b"cs_5_0\0")); }
+                soon(&text, b"cs_5_0\0", true)
+            };
+            if made.as_ref().is_err_and(|e| e == NOT_YET) { return Ok(true); }
             let made = made.or_else(|e| if e == APART && w.shared < 8192 && w.size.iter().product::<usize>() <= 64 { compile_later(&text, b"cs_5_0\0") } else { Err(e) });
             if made.as_ref().is_err_and(|e| e == APART) && w.shared < 8192 && w.size.iter().product::<usize>() <= 64 { return Err("its program is still being compiled".into()); }
             let made = made.and_then(|code| {
@@ -1831,6 +1833,7 @@ impl Card {
             crate::log!("gpu: compute shader {:#x} compiled for the card in {} ms: {}", w.cs, began.elapsed().as_millis(), made.as_ref().map_or_else(|e| e.clone(), |_| "ready".into()));
             self.cpipes.insert(name.clone(), made.ok());
         }
+        if self.peek { return Ok(false); }
         let program = self.cpipes[&name].ok_or("it did not compile")?;
         for (s, lo, hi) in written { self.dirtied(s, lo, hi)?; }
         let constants = self.constants(0, &words)?;
@@ -2041,7 +2044,7 @@ impl Card {
                 sel: img.sel, swap: format(img.dfmt, img.nfmt).is_some_and(|f| f.2) };
             what.key(&mut key);
             kinds.push(what);
-            if let Some((at, stencil)) = plane { views.push(self.depth_copy(at, stencil)?); } else if img.base == 0 || img.dfmt == 0 { views.push(null_mut()); } else {
+            if self.peek { if img.base != 0 && img.dfmt != 0 && plane.is_none() && (!line && !cube && !vol && !matches!(img.kind, 9 | 13) || img.kind == 13 && shader.mips >> i & 1 == 1) { return Err("a texture of another kind".into()); } views.push(null_mut()); } else if let Some((at, stencil)) = plane { views.push(self.depth_copy(at, stencil)?); } else if img.base == 0 || img.dfmt == 0 { views.push(null_mut()); } else {
                 if !line && !cube && !vol && !matches!(img.kind, 9 | 13) { return Err(format!("texture kind {}", img.kind)); }
                 if img.kind == 13 && shader.mips >> i & 1 == 1 { return Err("a level of a texture array".into()); }
                 if img.kind == 13 && !arr { img.kind = 9; }
@@ -2069,7 +2072,10 @@ impl Card {
             let (stride, records) = ((v[1] >> 16 & 0x3fff) as u64, v[2] as u64);
             let total = if stride == 0 { records } else { records * stride };
             let place = v[0] as u64 | (v[1] as u64 & 0xfff) << 32;
-            let (view, off) = if place == 0 || total == 0 { self.region = u64::MAX; (null_mut(), 0) } else { let b = self.buffer(place, total)?; (b.0, b.1) };
+            let (view, off) = if self.peek {
+                self.region = if place == 0 || total == 0 { u64::MAX } else { self.buffers.range(..=place).rev().take(8).find(|(s, b)| place + total <= **s + b.len).map_or(place & !0xffff, |(s, _)| *s) };
+                (null_mut(), 0)
+            } else if place == 0 || total == 0 { self.region = u64::MAX; (null_mut(), 0) } else { let b = self.buffer(place, total)?; (b.0, b.1) };
             self.places.push(self.region);
             views.push(view);
             offsets.push(off);

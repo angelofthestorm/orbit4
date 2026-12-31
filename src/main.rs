@@ -22,6 +22,7 @@ mod mem;
 mod net;
 mod nid;
 mod offer;
+mod shaders;
 mod registry;
 mod sound;
 mod splash;

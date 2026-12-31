@@ -74,8 +74,9 @@ unsafe extern "system" fn handle(h: *mut c_void, m: u32, w: usize, l: isize) -> 
         crate::entry::SHOW..=0x8003 if crate::entry::message(h, m) => 0,
         0x08 => { crate::pad::release_keys(); 0 }
         0xff => { crate::pad::raw(l); DefWindowProcW(h, m, w, l) }
-        0x03 | 0x05 => { crate::offer::place(h); crate::entry::place(h); DefWindowProcW(h, m, w, l) }
+        0x03 | 0x05 => { crate::offer::place(h); crate::shaders::moved(h); crate::entry::place(h); DefWindowProcW(h, m, w, l) }
         0x14 => 1,
+        0x113 if w == 2 => { crate::shaders::tick(h); 0 }
         0x113 => {
             static LAST: AtomicU64 = AtomicU64::new(0);
             crate::offer::tick(h);
@@ -97,13 +98,15 @@ unsafe fn main_loop() {
     let mut r = [0i32, 0, 1280, 720];
     const OVERLAPPED: u32 = 0x00CF_0000;
     AdjustWindowRect(r.as_mut_ptr(), OVERLAPPED, 0);
-    let h = CreateWindowExW(0, class.as_ptr(), wide("Orbit4 - starting").as_ptr(), OVERLAPPED, i32::MIN, i32::MIN, r[2] - r[0], r[3] - r[1], null_mut(), null_mut(), module, null_mut());
+    let (x, y, kind) = if std::env::var_os("ORBIT4_ASIDE").is_some() { (-9000, 0, 0x80) } else { (i32::MIN, i32::MIN, 0) };
+    let h = CreateWindowExW(kind, class.as_ptr(), wide("Orbit4 - starting").as_ptr(), OVERLAPPED, x, y, r[2] - r[0], r[3] - r[1], null_mut(), null_mut(), module, null_mut());
     if h.is_null() { crate::log!("the output window could not be opened (error {})", GetLastError()); return; }
     if std::env::args().any(|a| a == "--live" || a == "--press") { ShowWindow(h, 4); } else { ShowWindow(h, 5); SetForegroundWindow(h); }
     HANDLE.store(h as u64, Relaxed);
     let pads: [u64; 2] = [1 | 5 << 16, h as u64];
     if RegisterRawInputDevices(pads.as_ptr() as _, 1, 16) == 0 { crate::log!("PlayStation controllers will not work (error {})", GetLastError()); }
     SetTimer(h, 1, 1000, null_mut());
+    SetTimer(h, 2, 200, null_mut());
     let mut m = [0u64; 6];
     while GetMessageW(m.as_mut_ptr() as _, null_mut(), 0, 0) > 0 { TranslateMessage(m.as_ptr() as _); DispatchMessageW(m.as_ptr() as _); }
 }

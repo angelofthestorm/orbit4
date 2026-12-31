@@ -297,6 +297,10 @@ unsafe fn present(at: u64, a: Attr, n: u64) {
     let pitch = a.pitch.max(a.w);
     let on_card = std::env::var_os("ORBIT4_TEN_CPU").map_or(true, |_| !ten) && crate::raster::card::present_image(at, a.w, a.h, pitch, tiling, sel, if ten { 9 } else { 10 });
     if on_card { roll(at, n, ten); }
+    if crate::shaders::curious() {
+        let bright = |p: &u32| if ten { [p >> 20 & 0x3ff, p >> 10 & 0x3ff, p & 0x3ff].iter().any(|c| *c > 64) } else { [p >> 16 & 0xff, p >> 8 & 0xff, p & 0xff].iter().any(|c| *c > 16) };
+        crate::shaders::lit(crate::raster::card::glance(at).is_none_or(|(_, v)| v.iter().filter(|p| bright(p)).count() * 200 > v.len()));
+    }
     if !on_card || crate::window::wanted() {
         crate::raster::card::settle(at, pitch as u64 * a.h as u64 * 4);
         if !mem::readable(at, pitch as u64 * a.h as u64 * 4) { return; }
@@ -386,6 +390,12 @@ fn watch() {
         crate::threads::report_running();
     }
 }
+thread_local! { static AFTER: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(vec![]) }; }
+pub fn coming() -> Vec<(u64, u64)> {
+    let mut v = AFTER.with(|a| a.borrow().clone());
+    if let Some(l) = JOBS.lock().unwrap().get(&LANE.with(|l| l.get())) { for (_, _, j) in &l.jobs { if let Job::Draw(list, _) = j { v.extend(list.iter().map(|l| l.0)); } } }
+    v
+}
 fn gpu_thread(id: u64) {
     LANE.with(|l| l.set(id));
     crate::heap::keep();
@@ -399,7 +409,10 @@ fn gpu_thread(id: u64) {
         unsafe {
             match j {
                 Job::Draw(list, flip_to) => {
-                    for (dcb, ccb) in list { gpu::run_pair(dcb, ccb); }
+                    for (i, (dcb, ccb)) in list.iter().enumerate() {
+                        AFTER.with(|a| { let mut a = a.borrow_mut(); a.clear(); a.extend(list[i + 1..].iter().map(|l| l.0)); });
+                        gpu::run_pair(*dcb, *ccb);
+                    }
                     if let Some((i, m, a)) = flip_to { flip(i, m, a); }
                 }
                 Job::Ring(id, end) => ring(id, end),

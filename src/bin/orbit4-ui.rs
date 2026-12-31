@@ -282,7 +282,7 @@ struct Notice { text: String, bad: bool, button: Option<(&'static str, Act)>, si
 
 const C_INSTALL: usize = 100; const C_FIRMWARE: usize = 101; const C_FOLDER: usize = 102; const C_REFRESH: usize = 104;
 const C_BOOT_MENU: usize = 110; const C_START: usize = 111; const C_STOP: usize = 112; const C_RESET: usize = 113; const C_STOP_INST: usize = 114;
-const C_GPU: usize = 120; const C_SOFT: usize = 121; const C_COMPARE: usize = 122; const C_QUICK: usize = 123;
+const C_GPU: usize = 120; const C_SOFT: usize = 121; const C_COMPARE: usize = 122; const C_QUICK: usize = 123; const C_SHADERS: usize = 124; const C_PLAY: usize = 125;
 const C_SAVES: usize = 130; const C_GAMES_DIR: usize = 131; const C_REGISTER: usize = 132; const C_FW_DIR: usize = 133; const C_DROP_DIR: usize = 134; const C_PUP: usize = 135;
 const C_LOGFILE: usize = 140; const C_SHOTS: usize = 141;
 const C_GRID: usize = 150; const C_LIST: usize = 151; const C_SORT: usize = 152; const C_MORE: usize = 153;
@@ -863,6 +863,8 @@ impl App {
         let parts: [(&str, Vec<Row>); 4] = [
             ("Emulation", vec![
                 ("Renderer", "Graphics card is fastest. Software is slow, for when pictures look wrong. Compare runs both, to find faults.".into(), vec![("Graphics card", C_GPU, ren == "gpu"), ("Software", C_SOFT, ren == "software"), ("Compare", C_COMPARE, ren == "compare")]),
+                ("Show shader compiling", "Shows how many are left: over the game's picture while it starts, in a corner while you play.".into(), vec![("", C_SHADERS, self.setting("shaders") != Some("0"))]),
+                ("Play while shaders compile", "Off: the game waits until they are ready. On: it starts sooner, but parts of the picture can be missing or wrong until you restart it.".into(), vec![("", C_PLAY, self.setting("play") == Some("1"))]),
                 ("Skip sign-in", "Go straight to the home screen, without the welcome and sign-in screens.".into(), vec![("", C_QUICK, quick)]),
             ]),
             ("Games", vec![
@@ -893,7 +895,7 @@ impl App {
                 let mut x = q.r - self.px(20);
                 let several = controls.iter().any(|c| (C_GPU..=C_COMPARE).contains(&c.1));
                 for (label, cmd, on) in controls.into_iter().rev() {
-                    if cmd == C_QUICK || cmd == C_AUTO {
+                    if matches!(cmd, C_QUICK | C_AUTO | C_SHADERS | C_PLAY) {
                         let s = Rect { l: x - self.px(44), t: y + self.px(26), r: x, b: y + self.px(50) };
                         round(p, s, self.px(12), if on { 0x2c6be0 } else if self.hot == Act::Cmd(cmd) { 0x465069 } else { 0x39425a });
                         let k = if on { s.r - self.px(21) } else { s.l + self.px(3) };
@@ -1010,6 +1012,8 @@ impl App {
         let mut cmd = Command::new(&self.core);
         cmd.args(&args).env("ORBIT4_FIRMWARE", &self.firmware).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
         if task == Task::Install { cmd.env("ORBIT4_PROGRESS", "1"); }
+        let shaders = [("hide", self.setting("shaders") == Some("0")), ("now", self.setting("play") == Some("1"))];
+        cmd.env("ORBIT4_SHADERS", shaders.iter().filter(|s| s.1).map(|s| s.0).collect::<Vec<_>>().join(","));
         cmd.env_remove("ORBIT4_UPDATE");
         if let (Task::Title, Some(r), None) = (task, &self.release, &self.up) { cmd.env("ORBIT4_UPDATE", &r.version); }
         match cmd.spawn() {
@@ -1344,6 +1348,8 @@ impl App {
             C_AUTO => { let v = if self.setting("updates") == Some("0") { "1" } else { "0" }; self.set("updates", v); }
             C_NEWS => { let v = self.release.as_ref().map_or(update::VERSION, |r| &r.version).to_string(); open(Path::new(&update::page(&v))); }
             C_STOP_UPD => if self.staged.is_some() { self.update_over(); self.tell("The update was cancelled.", false, None); } else { update::STOP.store(true, Relaxed); },
+            C_SHADERS => { let v = if self.setting("shaders") == Some("0") { "1" } else { "0" }; self.set("shaders", v); }
+            C_PLAY => { let v = if self.setting("play") == Some("1") { "0" } else { "1" }; self.set("play", v); }
             C_QUICK => { let v = if self.setting("quick") == Some("1") { "0" } else { "1" }; self.set("quick", v); }
             C_GRID | C_LIST => { self.grid = cmd == C_GRID; self.scroll = 0; self.set("view", if cmd == C_GRID { "grid" } else { "list" }); }
             C_SORT => {

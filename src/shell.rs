@@ -80,6 +80,7 @@ pub fn start_game_side() {
             let w: Vec<&str> = line.split_whitespace().collect();
             match w.as_slice() {
                 ["quit"] => { crate::log!("-- stopped: closed from the menu --"); crate::kernel::finish(0) }
+                ["play"] => crate::shaders::skip(),
                 ["mute", m] => crate::sound::QUIET.store(*m == "1", Relaxed),
                 ["pad", b, s, t] => {
                     let n = |x: &str| u32::from_str_radix(x, 16).unwrap_or(0);
@@ -92,7 +93,7 @@ pub fn start_game_side() {
         crate::kernel::finish(0)
     });
 }
-fn tell_menu(line: &str) {
+pub fn tell_menu(line: &str) {
     if !GAME.load(Relaxed) { return; }
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{line}");
@@ -175,7 +176,7 @@ pub fn open_uri(uri: &str) {
 pub fn table_changed(table: &str) {
     menu_event(0x2d, &format!("{{\"DbPath\":\"/system/priv/mms/app.db\",\"TableName\":\"{table}\"}}"));
 }
-fn say(line: &str) {
+pub fn say(line: &str) {
     if let Some(g) = RUNNING.lock().unwrap().as_ref() { let _ = g.to.send(line.to_string()); }
 }
 static FOCUS: AtomicU32 = AtomicU32::new(0);
@@ -232,6 +233,7 @@ pub fn controller_focus(app: u32) {
     HELD.store(if app == GAME_APP { crate::pad::buttons_now() } else { 0 }, Relaxed);
     if app == GAME_APP { crate::pad::forward_now(); } else { say("pad 0 80808080 0"); }
 }
+pub fn game_in_front() -> bool { FOCUS.load(Relaxed) == GAME_APP }
 fn game_has_controller() -> bool { CONTROLLER.load(Relaxed) == GAME_APP && KEYBOARD.load(Relaxed) == 0 && running_title().is_some() }
 static KEYBOARD: AtomicU32 = AtomicU32::new(0);
 pub fn keyboard(client: u32) {
@@ -450,6 +452,7 @@ fn follow(title: String, id: u32, output: Pipe) {
                     std::thread::spawn(move || say(&format!("answer {id} {}", crate::ipmi::serve_remote(&q))));
                 }
                 ["running"] => { crate::log!("shell: {title} is running"); tell(event::LAUNCH_END, &title); }
+                ["shaders", s @ ..] => crate::shaders::told(s),
                 ["screen", h] => { crate::log!("shell: {title} shares its pictures"); SCREEN.store(u64::from_str_radix(h, 16).unwrap_or(0), Relaxed); end_splash(LAUNCH_MOST); }
                 ["hide-splash"] => { crate::log!("shell: {title} takes the launch picture down"); end_splash(LAUNCH_LEAST); }
                 _ => {}

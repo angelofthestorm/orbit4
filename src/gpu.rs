@@ -15,7 +15,7 @@ impl Regs {
     fn set(&mut self, r: u32, v: u32) { if let Some(x) = self.0.get_mut(r as usize) { *x = v; } }
 }
 #[derive(Default)]
-pub struct Gpu { tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64), std::hash::BuildHasherDefault<crate::gcn::Hash>>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64, indirect: u64, queue: u64 }
+pub struct Gpu { looked: std::collections::HashSet<u64>, rest: Vec<(u64, u64)>, tally: BTreeMap<String, u64>, regs: Regs, seen: BTreeSet<String>, known: std::collections::HashSet<(u8, u64, u64, u64), std::hash::BuildHasherDefault<crate::gcn::Hash>>, unknown: BTreeSet<u8>, pub draws: u64, pub dispatches: u64, instances: u32, index_type: u32, index_base: u64, indirect: u64, queue: u64 }
 pub static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 pub static TRACE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn tracing() -> bool { trace_frame() }
@@ -298,6 +298,8 @@ impl Gpu {
         if depth > 4 || dwords == 0 || dwords > 1 << 22 || !mem::readable(at, dwords * 4) { return; }
         let w = std::slice::from_raw_parts(at as *const u32, dwords as usize);
         let mut i = 0;
+        self.rest.truncate(depth as usize);
+        self.rest.push((0, 0));
         while i < w.len() {
             let h = w[i];
             match h >> 30 {
@@ -305,11 +307,48 @@ impl Gpu {
                 3 => {
                     let n = (h >> 16 & 0x3fff) as usize + 1;
                     if i + 1 + n > w.len() { return; }
+                    self.rest.truncate(depth as usize + 1);
+                    self.rest[depth as usize] = (at + (i + 1 + n) as u64 * 4, dwords - (i + 1 + n) as u64);
                     self.packet((h >> 8) as u8, &w[i + 1..i + 1 + n], depth);
                     i += 1 + n;
                 }
                 0 => i += (h >> 16 & 0x3fff) as usize + 2,
                 _ => i += 1,
+            }
+        }
+    }
+    unsafe fn look_ahead(&mut self, cs: u64, groups: [u32; 3], indirect: Option<u64>) {
+        if !self.looked.insert(cs) || crate::shaders::play_now() { return; }
+        let regs = &self.regs;
+        if !crate::raster::look_ahead(&|r| regs.get(r), cs, groups, indirect) { return; }
+        let (mut regs, mut left, mut found) = (Regs(self.regs.0.clone()), 1 << 20, 0);
+        let coming: Vec<(u64, u64)> = self.rest.iter().rev().copied().chain(crate::videoout::coming()).collect();
+        for (at, n) in coming { self.look_through(&mut regs, at, n, 0, &mut left, &mut found); }
+        if found > 0 { log!("gpu: {found} more long programs begun ahead of their turn"); }
+    }
+    unsafe fn look_through(&mut self, regs: &mut Regs, at: u64, dwords: u64, depth: u32, left: &mut u64, found: &mut u32) {
+        if depth > 4 || dwords == 0 || dwords > *left || !mem::readable(at, dwords * 4) { return; }
+        *left -= dwords;
+        let w = std::slice::from_raw_parts(at as *const u32, dwords as usize);
+        let mut i = 0;
+        while i < w.len() {
+            let h = w[i];
+            if h == ONE_WORD_NOP || h >> 30 == 1 || h >> 30 == 2 { i += 1; continue; }
+            let n = (h >> 16 & 0x3fff) as usize + 1;
+            if i + 1 + n > w.len() { return; }
+            let a = &w[i + 1..i + 1 + n];
+            i += 1 + n;
+            if h >> 30 == 0 { continue; }
+            match (h >> 8) as u8 {
+                op @ (0x68 | 0x76) => { let base = if op == 0x68 { 0x2000 } else { 0x2c00 }; for (i, v) in a[1..].iter().enumerate() { regs.set(base + (a[0] & 0xffff) + i as u32, *v); } }
+                0x3f | 0x33 if a.len() >= 3 => self.look_through(regs, a[0] as u64 | (a[1] as u64 & 0xffff) << 32, a[2] as u64 & 0xf_ffff, depth + 1, left, found),
+                op @ (0x15 | 0x16) => {
+                    let cs = (regs.get(0x2e0c) as u64 | (regs.get(0x2e0d) as u64 & 0xff) << 32) << 8;
+                    if !self.looked.insert(cs) { continue; }
+                    let (groups, indirect) = if op == 0x15 && a.len() >= 3 { ([a[0], a[1], a[2]], None) } else { ([1; 3], Some(0)) };
+                    if crate::raster::look_ahead(&|r| regs.get(r), cs, groups, indirect) { *found += 1; }
+                }
+                _ => {}
             }
         }
     }
@@ -346,6 +385,7 @@ impl Gpu {
             0x16 => {
                 let at = if self.queue != 0 && a.len() >= 3 { addr(0) & !3 } else { self.indirect + arg(0) as u64 };
                 if crate::raster::card::newer(at, 12) {
+                    self.look_ahead(self.shader(0x2e0c), [1; 3], Some(at));
                     let (s, regs) = (self.shader(0x2e0c), &self.regs);
                     let t = Instant::now();
                     let ran = crate::raster::dispatch_from(&|r| regs.get(r), s, at);
@@ -368,6 +408,7 @@ impl Gpu {
                     if keeping() { let _ = std::fs::write(&f, std::slice::from_raw_parts(s as *const u8, 0x4000)); }
                     log!("gpu: {f} size {:?} rsrc2 {:#x} user data {:x?}", [0x2e07, 0x2e08, 0x2e09].map(|r| self.reg(r)), self.reg(0x2e13), (0..16).map(|i| self.reg(0x2e40 + i)).collect::<Vec<_>>());
                 }
+                self.look_ahead(s, [arg(0), arg(1), arg(2)], None);
                 let t = Instant::now(); let regs = &self.regs; crate::raster::dispatch(&|r| regs.get(r), s, [arg(0), arg(1), arg(2)]); spent(1, t); }
             0x10 if a.len() >= 4 && arg(0) & !0xf == 0x6875_0780 => {
                 let to = addr(1) & !3;
